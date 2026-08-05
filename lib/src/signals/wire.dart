@@ -401,10 +401,14 @@ class _Wire {
 
     var newValue = LogicValue.of(val, fill: fill, width: width);
 
+    // LogicValue.of is called with this wire's width, so public inputs are
+    // truncated/extended before this defensive mismatch check can fire.
+    // coverage:ignore-start
     if (newValue.width != width) {
       throw PutException(signalName,
           'Updated value width mismatch. The width of $val should be $width.');
     }
+    // coverage:ignore-end
 
     if (_isPutting) {
       // if this is the result of a cycle, then contention!
@@ -445,9 +449,6 @@ class _Wire {
       _isPutting = false;
     }
   }
-
-  @override
-  String toString() => 'wire $hashCode';
 }
 
 /// Transforms a proposed wire value into the value that may be stored.
