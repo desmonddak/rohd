@@ -12,6 +12,7 @@ export 'src/diagnostics/diagnostics.dart';
 export 'src/exceptions/exceptions.dart';
 export 'src/external.dart';
 export 'src/finite_state_machine.dart';
+export 'src/formal/lean_model.dart';
 export 'src/fst/fst_block_reader.dart';
 export 'src/fst/fst_types.dart';
 export 'src/fst/fst_waveform_query.dart';
