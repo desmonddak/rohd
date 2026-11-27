@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Add `LeanSynthesizer` and `LeanModel` (experimental), which translate a built module into executable Lean 4 definitions: combinational functions and `State`/`cycle` transition systems, two-state or four-state, with symbolic widths where a signal is only transported, so that a property can be proved for every width at once.
+- Add `package:rohd/lean.dart` (experimental) for checking those models from tests: a Lean process that stays running, a per-user record of checks that have passed (`ROHD_LEAN_CACHE`, default `~/.cache/rohd/lean`), and comparison of a model with ROHD's simulation and the generated SystemVerilog. Checks are skipped when Lean is not installed unless `ROHD_REQUIRE_LEAN=1`.
+- Ship the Lean `Rohd` library (`lean/`) in the package: definitions, tactics, gate specifications, integer arithmetic specifications and four-state semantics. A dependent package reaches it through a Lake project written under its `.dart_tool`.
 - Add a public `rohd_test.dart` comparison API and select packed SystemVerilog automatically when Icarus lacks enum support.
 - Add cross-platform Dart entry points for root checks and tests, and remove Unix-only tool discovery from waveform tests.
 - Accept Windows-style line endings when parsing VCD files and avoid open waveform files in registry tests.
