@@ -540,6 +540,10 @@ end $namespace
     if (_vectors.isEmpty) {
       throw LeanSynthesisException('No vectors have been recorded.');
     }
+    if (top.outputs.isEmpty) {
+      throw LeanSynthesisException(
+          '$topName has no outputs to compare with its model.');
+    }
     return isSequential ? _traceGuards(label) : _tableGuards();
   }
 

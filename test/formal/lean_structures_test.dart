@@ -1153,6 +1153,17 @@ ${model.kernelCheckedAudit('${t}_commutes')}
       expect(() => LeanModel(block), rejects('non-constant'));
     });
 
+    test('comparing a module that has no outputs with simulation', () async {
+      // There is nothing to compare, and a check that compared nothing
+      // would pass whatever the model said.
+      final dut = LeanTestDut('LeanUnsupported_NoOutputs',
+          {'a': Logic(name: 'a', width: 4)}, (i) => {});
+      await dut.build();
+      final model = LeanModel(dut);
+      expect(model.exhaustiveGuards, rejects('no outputs'));
+      expect(model.sampledGuards, rejects('no outputs'));
+    });
+
     structureTest('bidirectional ports', () async {
       final net = LogicNet(name: 'bus');
       final dut = _InOutDut(net);
