@@ -35,3 +35,7 @@ coverage/
 !test/example_icarus_waves.vcd
 !test/example_verilator_waves.vcd
 !test/sv_param_passthrough.sv
+
+# Lean build outputs; the Lean sources themselves are part of the package
+lean/.lake/
+lean/Rohd/Gen/

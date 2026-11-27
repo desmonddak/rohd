@@ -1,0 +1,15 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Lean 4 project for formal verification of ROHD designs.
+#
+# `Rohd` holds the definitions, tactics and specifications that generated
+# models of ROHD modules rely on. A package that depends on ROHD reaches this
+# library through a Lake project that ROHD generates under its `.dart_tool`,
+# so nothing here is built inside the installed package.
+
+name = "rohd"
+defaultTargets = ["Rohd"]
+
+[[lean_lib]]
+name = "Rohd"
