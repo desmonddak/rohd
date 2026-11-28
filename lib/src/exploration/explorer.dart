@@ -430,6 +430,35 @@ class Explorer {
         point = {...point, knob.path: int.parse(wanted!.group(2)!)};
       }
     }
+    if (start == null && report.obstacle == null) {
+      // Uniform seeds miss boundaries such as a zero index into one entry,
+      // or a result that must be wider than its operands.
+      const small = (1, 1, 1);
+      for (final knob in signature.knobs.values.toList()) {
+        if (!inTime()) {
+          break;
+        }
+        final value = switch (knob.kind) {
+          KnobKind.number => 0,
+          KnobKind.width => 2,
+          _ => null,
+        };
+        if (value == null) {
+          continue;
+        }
+        final result = await attempt({knob.path: value}, small);
+        if (result.built != null) {
+          start = result.built;
+          startShape = result.shape;
+          sizes = small;
+          break;
+        }
+        if (result.obstacle != null) {
+          report.obstacle = '${result.obstacle}';
+          break;
+        }
+      }
+    }
     for (var trial = 0;
         start == null && report.obstacle == null && trial < 60 && inTime();
         trial++) {

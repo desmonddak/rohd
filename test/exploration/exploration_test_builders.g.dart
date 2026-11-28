@@ -15,7 +15,8 @@
 
 import 'package:rohd/exploration.dart';
 import 'exploration_test_modules.dart' as lib0;
-import 'package:rohd/src/signals/signals.dart' as lib1;
+import 'package:rohd/src/values/values.dart' as lib1;
+import 'package:rohd/src/signals/signals.dart' as lib2;
 
 /// The classes of module in the tests of exploration, each with how to build one.
 final List<ModuleSignature> testSignatures = [
@@ -42,6 +43,18 @@ final List<ModuleSignature> testSignatures = [
           invert: a.toggle('invert', base: false),
           enable: a.given('enable') ? a.signal('enable', 'enable') : null)),
   ModuleSignature(
+      'CodecProbe',
+      'exploration_test_modules.dart',
+      (a) => lib0.CodecProbe<dynamic>(
+          lib2.TypedLogicArray<lib2.Logic, dynamic>(
+              a.list<int>('payload.dimensions',
+                  (i0) => a.number('payload.dimensions[]')),
+              ({name}) => a.signal('payload.elementBuilder', 'elementBuilder'),
+              valueCodec: lib1.LogicValueCodec.logicValue,
+              numUnpackedDimensions:
+                  a.number('payload.numUnpackedDimensions', base: 0)),
+          codec: lib1.LogicValueCodec.logicValue)),
+  ModuleSignature(
       'Delegating',
       'exploration_test_modules.dart',
       (a) => lib0.Delegating(
@@ -58,8 +71,8 @@ final List<ModuleSignature> testSignatures = [
       'Selector',
       'exploration_test_modules.dart',
       (a) => lib0.Selector(lib0.Choices(
-          a.list<lib1.Logic>('choices.alternatives',
-              (i0) => a.signal('choices.alternatives[]', 'alternatives$i0')),
+          a.list<lib2.Logic>('choices.alternatives',
+              (i1) => a.signal('choices.alternatives[]', 'alternatives$i1')),
           a.signal('choices.select', 'select')))),
   ModuleSignature.notBuilt('Shaped', 'exploration_test_modules.dart',
       obstacle: 'a function is needed', path: 'widthOf'),

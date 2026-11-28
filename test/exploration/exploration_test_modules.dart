@@ -95,6 +95,18 @@ class Applied extends Module {
   }
 }
 
+/// Uses both an explicit codec and a nested typed array with an optional one.
+class CodecProbe<V> extends Module {
+  final LogicValueCodec<V> codec;
+  final TypedLogicArray<Logic, V> payload;
+
+  CodecProbe(this.payload, {required this.codec}) {
+    final element = payload.arrayElements.first;
+    final input = addInput('data', element, width: element.width);
+    addOutput('y', width: element.width) <= input;
+  }
+}
+
 /// The ports that a [Selector] chooses between.
 class Choices {
   /// The alternatives.

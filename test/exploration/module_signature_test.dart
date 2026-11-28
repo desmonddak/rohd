@@ -11,6 +11,7 @@
 @TestOn('vm')
 library;
 
+import 'package:rohd/rohd.dart';
 import 'package:rohd/src/exploration/module_signature.dart';
 import 'package:test/test.dart';
 
@@ -71,6 +72,16 @@ void main() {
     // A signal named as an enable is one bit, whatever else is wide.
     expect(module.input('enable').width, 1);
     expect(module.dumpSystemVerilog(), contains('^'));
+  });
+
+  test('packed codec is available for both explicit and nested typed values',
+      () async {
+    final probe = _signature('CodecProbe').construct(const {}).module
+        as CodecProbe<dynamic>;
+    await probe.build();
+    expect(probe.payload.valueCodec, same(LogicValueCodec.logicValue));
+    final bits = LogicValue.ofString('10xz');
+    expect(probe.codec.encode(probe.codec.decode(bits)), bits);
   });
 
   test('a constructor says what it does not accept by throwing', () {
@@ -152,6 +163,7 @@ void main() {
       'AndCombiner',
       'Applied',
       'Chain',
+      'CodecProbe',
       'Delegating',
       'OrCombiner',
       'Selector',

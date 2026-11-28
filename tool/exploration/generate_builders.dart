@@ -112,6 +112,14 @@ class BuilderGenerator {
   static bool _inCore(InterfaceType type, String name) =>
       type.element.name == name && type.element.library.uri.isScheme('dart');
 
+  static bool _packedCodec(InterfaceType type) =>
+      _isRohd(type, 'LogicValueCodec') &&
+      (type.typeArguments.single is DynamicType ||
+          _isRohd(type.typeArguments.single, 'LogicValue'));
+
+  String _identityCodec(InterfaceType type) =>
+      '${_type(type).split('<').first}.logicValue';
+
   /// How [library] is imported from [output].
   String _address(LibraryElement library) {
     final uri = library.uri;
@@ -253,6 +261,11 @@ class BuilderGenerator {
       }
       return null;
     }
+    // Bounds inference gives an unconstrained value type `dynamic`, so
+    // typed arrays cannot select the packed codec by type on their own.
+    if (_packedCodec(type) && type.typeArguments.single is DynamicType) {
+      return _identityCodec(type);
+    }
     // Without a default it may be null: a signal or a number that the
     // module does without unless it is given.
     if (!_isRohd(type, 'Logic') &&
@@ -304,6 +317,9 @@ class BuilderGenerator {
     }
     if (type.isDartCoreObject || _isRohd(type, 'Logic')) {
       return "a.signal('$path', $name)";
+    }
+    if (_packedCodec(type)) {
+      return _identityCodec(type);
     }
     if (type.isDartCoreList || type.isDartCoreIterable) {
       final element = type.typeArguments.first;

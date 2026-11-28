@@ -182,6 +182,23 @@ void main() {
     expect(report.suggestion, contains('pending'));
   });
 
+  test('a small boundary seed can build a zero-indexed singleton', () async {
+    final signature = ModuleSignature('IndexedSingleton', 'test.dart', (args) {
+      final indices =
+          args.list('indices', (_) => args.number('indices[]'));
+      if (indices.length != 1 || indices.single != 0) {
+        throw ArgumentError('The only source index in a singleton is zero.');
+      }
+      return Chain(Logic(width: 3), stages: 1);
+    });
+    final report = (await Explorer(lean: false, budget: Duration.zero)
+            .explore([signature]))
+        .single;
+    expect(report.fromSignature, isTrue);
+    expect(report.knobs['indices.length']!.start, 1);
+    expect(report.knobs['indices[]']!.start, 0);
+  });
+
   test('discovery skips the sweep but replays the exact representatives',
       () async {
     final builds = <(int, ChainOperation, bool)>[];
