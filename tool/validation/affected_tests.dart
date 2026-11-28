@@ -46,6 +46,9 @@ class SourceLibrary {
   /// The files that are parts of it, by id. Their code is in [code].
   final Set<String> parts = {};
 
+  /// The files that are parts of it, by path.
+  final Set<String> partFiles = {};
+
   /// The libraries one of which it imports or exports, depending on where
   /// the program runs, by path. The names in its code are resolved to one
   /// of them and the program may run another, so it counts as naming all.
@@ -344,6 +347,7 @@ class TestSources {
           final part = _resolve(directive.uri.stringValue ?? '', file);
           if (part != null && File(part).existsSync()) {
             library.parts.add(_id(part));
+            library.partFiles.add(part);
             take(part);
           }
         }
@@ -567,23 +571,14 @@ class TestSources {
     for (final file in _sources(root)) file.split('/').first
   };
 
-  /// The key of the test file at [path], run with [arguments] given to the
-  /// test runner. [resolve] must have been given the file first.
-  ///
-  /// The key is text that says what it is made of, a line for each thing,
-  /// so that two keys can be compared to see what changed.
-  String key(String path, {List<String> arguments = const []}) {
+  /// What the test file at [path] can read: the reasons its code can find
+  /// a file that is not named, if it has any, and the places that are
+  /// named, each by what to call it with where it is and how the names in
+  /// it begin.
+  (List<String>, Map<String, (String, String)>) _reads(String path) {
     final runs = used(path);
-    final lines = <String>[
-      for (final library in runs) 'code ${library.id} ${library.code}',
-      for (final library in imported(path))
-        if (!runs.contains(library)) 'outline ${library.id} ${library.outline}',
-    ]..sort();
-
-    // What can be read: the places that a trusted library reads by its
-    // own convention and the places written out in the rest, each by what
-    // to call it with where it is and how the names in it begin, and
-    // everything if code that is not trusted can find a path.
+    // The places that a trusted library reads by its own convention and
+    // the places written out in the rest.
     final read = <String, (String, String)>{};
     final reasons = <String>[];
     for (final library in runs) {
@@ -645,6 +640,23 @@ class TestSources {
         }
       }
     }
+    return (reasons, read);
+  }
+
+  /// The key of the test file at [path], run with [arguments] given to the
+  /// test runner. [resolve] must have been given the file first.
+  ///
+  /// The key is text that says what it is made of, a line for each thing,
+  /// so that two keys can be compared to see what changed.
+  String key(String path, {List<String> arguments = const []}) {
+    final runs = used(path);
+    final lines = <String>[
+      for (final library in runs) 'code ${library.id} ${library.code}',
+      for (final library in imported(path))
+        if (!runs.contains(library)) 'outline ${library.id} ${library.outline}',
+    ]..sort();
+
+    final (reasons, read) = _reads(path);
     return [
       'What ${_id(File(path).absolute.path)} depends on, as of 1.',
       'arguments ${arguments.join(' ')}',
@@ -1063,6 +1075,170 @@ class _Names extends RecursiveAstVisitor<void> {
   }
 }
 
+/// The files and directories that the run [trace] is of opened to read,
+/// and the programs it started, each by its full path, with [root] being
+/// where the run began. Left out are those that the compiler of the test
+/// opened, and those opened only to write.
+///
+/// [trace] is what `strace -f -y` writes of `openat`, `execve`, `clone` and
+/// the like: each line begins with the thread it is of, and a thread is of
+/// the program that the thread it came from was of until it starts another.
+Set<String> openedIn(List<String> trace, String root) {
+  final opened = RegExp(r' = \d+<([^>]+)>$');
+  final started = RegExp(r'^\d+ execve\("([^"]+)"');
+  final spawned =
+      RegExp(r'^(\d+) (?:<\.\.\. )?(?:clone3?|v?fork)[( ].* = (\d+)$');
+  final from = <String, String>{};
+  final compiles = <String>{};
+  for (final line in trace) {
+    final spawn = spawned.firstMatch(line);
+    if (spawn != null) {
+      from[spawn.group(2)!] = spawn.group(1)!;
+    } else if (started.hasMatch(line) &&
+        line.contains('frontend_server') &&
+        !line.contains(' = -1 ')) {
+      compiles.add(line.substring(0, line.indexOf(' ')));
+    }
+  }
+  bool compiling(String thread) {
+    String? at = thread;
+    for (var depth = 0; at != null && depth < 64; depth++) {
+      if (compiles.contains(at)) {
+        return true;
+      }
+      at = from[at];
+    }
+    return false;
+  }
+
+  final paths = <String>{};
+  for (final line in trace) {
+    final path = opened.firstMatch(line)?.group(1) ??
+        (line.endsWith(' = 0') ? started.firstMatch(line)?.group(1) : null);
+    if (path != null &&
+        !line.contains('O_WRONLY') &&
+        !compiling(line.substring(0, line.indexOf(' ')))) {
+      paths.add(path.startsWith('/') ? path : '$root/$path');
+    }
+  }
+  return paths;
+}
+
+/// Runs each of [files] by itself under `strace`, [jobs] at a time, and
+/// gives each source that a run opened and that its key leaves out, and
+/// each directory of sources that a run listed outside the places its key
+/// names, with each file that did not pass. [arguments] go to the test
+/// runner. A source is a file that the version control keeps, in the
+/// package or in a package beside it.
+///
+/// Everything the test starts is watched: the simulators, the compilers
+/// and Lean as well as the test. What compiles the test is not: it reads
+/// the code, which [checkCoverage] is for, and the code of the test file
+/// compiled before. A test file whose key holds every file is not run,
+/// there being nothing to find.
+///
+/// This checks what the keys take on trust about files, as [checkCoverage]
+/// does about code, and as far as the tests go: what a test would read
+/// under conditions that did not arise is not seen.
+Future<List<String>> checkReads(TestSources sources, List<String> files,
+    {List<String> arguments = const [],
+    int jobs = 1,
+    void Function(String progress)? log}) async {
+  await sources.resolve(files);
+  final root = sources.root;
+  final homes = {
+    root,
+    for (final package in sources._packages.values)
+      package.substring(0, package.length - (package.endsWith('/lib/') ? 5 : 1))
+  };
+  final all = {
+    for (final home in homes)
+      for (final source in sources._sources(home)) '$home/$source'
+  };
+  final holding = <String>{};
+  for (final source in all) {
+    var directory = File(source).parent.path;
+    while (holding.add(directory) && !homes.contains(directory)) {
+      directory = Directory(directory).parent.path;
+    }
+  }
+  // What the test runner and the package manager read of a package, which
+  // is settled in the list of packages that every key holds.
+  const itsOwn = {
+    'pubspec.yaml', 'pubspec.lock', 'pubspec_overrides.yaml', //
+    'dart_test.yaml', 'analysis_options.yaml',
+  };
+  final scratch = Directory.systemTemp.createTempSync('affected_reads_');
+  final amiss = <String>[];
+  final pending = [
+    for (final file in files)
+      if (sources._reads(file).$1.isEmpty) file
+  ];
+
+  Future<void> next() async {
+    while (pending.isNotEmpty) {
+      final file = pending.removeAt(0);
+      final id = file.substring(root.length + 1);
+      final places = sources._reads(file).$2.values;
+      final keyed = <String>{
+        for (final library in sources.imported(file)) ...[
+          library.path,
+          ...library.partFiles
+        ]
+      };
+      final trace = File('${scratch.path}/${id.hashCode}.txt');
+      final watch = Stopwatch()..start();
+      final ProcessResult run;
+      try {
+        run = await Process.run(
+            'strace',
+            [
+              '-f', '-qq', '-y', '--seccomp-bpf', '-s', '1024', '-e', //
+              'trace=openat,open,execve,clone,clone3,fork,vfork', '-e',
+              'signal=none', '-o', trace.path, Platform.resolvedExecutable,
+              'test', ...arguments, id
+            ],
+            workingDirectory: root);
+      } on ProcessException {
+        throw StateError('strace is needed to see what a test reads.');
+      }
+      final found = <String>{};
+      if (run.exitCode != 0) {
+        found.add('$id did not pass.');
+      }
+      final paths = openedIn(trace.readAsLinesSync(), root);
+      trace.deleteSync();
+      for (final path in paths) {
+        bool within((String, String) place) =>
+            path == place.$1 || path.startsWith('${place.$1}/${place.$2}');
+        final name =
+            path.startsWith('$root/') ? path.substring(root.length + 1) : path;
+        if (all.contains(path)) {
+          if (!keyed.contains(path) &&
+              !itsOwn.contains(path.split('/').last) &&
+              !places.any(within)) {
+            found.add('$id read $name, which its key leaves out.');
+          }
+        } else if (holding.contains(path) &&
+            !places.any((place) =>
+                path == place.$1 || path.startsWith('${place.$1}/'))) {
+          found.add('$id listed $name, which its key does not name.');
+        }
+      }
+      amiss.addAll(found);
+      log?.call('$id: ${(watch.elapsedMilliseconds / 1000).toStringAsFixed(1)} '
+          's${found.isEmpty ? '' : ', ${found.length} findings'}');
+    }
+  }
+
+  try {
+    await Future.wait([for (var job = 0; job < jobs; job++) next()]);
+  } finally {
+    scratch.deleteSync(recursive: true);
+  }
+  return amiss..sort();
+}
+
 /// The test files at or under each of [paths], within the package at
 /// [root], in order.
 List<String> testFiles(String root, List<String> paths) => [
@@ -1202,6 +1378,8 @@ Future<List<String>> checkCoverage(
 ///   package, each with the libraries that are the reason.
 /// - `--check-coverage DIRECTORY`: check the keys against the coverage that
 ///   `dart test --coverage=DIRECTORY` collected.
+/// - `--check-reads`: run each test file by itself under `strace` and check
+///   the keys against the files that each run opened.
 ///
 /// A library of this package that reaches files or processes only as its
 /// callers direct is named in `tool/validation/affected_tests.json`, under
@@ -1212,6 +1390,7 @@ Future<List<String>> checkCoverage(
 Future<void> main(List<String> arguments) async {
   var list = false;
   var free = false;
+  var reads = false;
   String? why;
   String? coverage;
   final settings = File('tool/validation/affected_tests.json');
@@ -1234,6 +1413,8 @@ Future<void> main(List<String> arguments) async {
         why = arguments[++index];
       case '--check-coverage':
         coverage = arguments[++index];
+      case '--check-reads':
+        reads = true;
       case '--':
         passedOn = arguments.sublist(index + 1);
         index = arguments.length;
@@ -1251,6 +1432,15 @@ Future<void> main(List<String> arguments) async {
     stdout.writeln(amiss.isEmpty
         ? 'No test ran a source that its key leaves out.'
         : '${amiss.length} sources ran that a key leaves out.');
+    exit(amiss.isEmpty ? 0 : 1);
+  }
+  if (reads) {
+    final amiss = await checkReads(sources, files,
+        arguments: passedOn, log: stderr.writeln);
+    amiss.forEach(stdout.writeln);
+    stdout.writeln(amiss.isEmpty
+        ? 'No test read a source that its key leaves out.'
+        : '${amiss.length} findings.');
     exit(amiss.isEmpty ? 0 : 1);
   }
   final resolved = await sources.resolve(files);

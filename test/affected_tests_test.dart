@@ -357,6 +357,36 @@ void main([String given = '']) {
     expect(await TestSources(package.path).resolve(files), 6);
   });
 
+  test('what a run opened is read from a trace of it', () {
+    const trace = [
+      '10 execve("/sdk/dartvm", ["dartvm", "test.snapshot"], 0x1) = 0',
+      '10 openat(AT_FDCWD</p>, "data/a.txt", O_RDONLY) = 5</p/data/a.txt>',
+      '10 openat(AT_FDCWD</p>, "gone.txt", O_RDONLY) = -1 ENOENT (No file)',
+      '10 openat(AT_FDCWD</p>, "out.txt", O_WRONLY|O_CREAT) = 6</p/out.txt>',
+      '10 openat(AT_FDCWD</p>, "data", O_RDONLY|O_DIRECTORY) = 7</p/data>',
+      // A thread of the test, and programs that the thread starts.
+      '10 clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 11',
+      '11 clone(child_stack=NULL, flags=SIGCHLD) = 12',
+      '12 execve("/usr/bin/iverilog", ["iverilog", "x.sv"], 0x1) = 0',
+      '12 openat(AT_FDCWD</tmp/s>, "x.sv", O_RDONLY) = 3</tmp/s/x.sv>',
+      '12 execve("tool/run.sh", ["tool/run.sh"], 0x1) = 0',
+      // The compiler, and a thread of it.
+      '10 vfork( <unfinished ...>',
+      '20 execve("/sdk/aot", ["aot", "/sdk/frontend_server.snapshot"]) = 0',
+      '10 <... vfork resumed>) = 20',
+      '20 clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 21',
+      '21 openat(AT_FDCWD</p>, "/p/t.dart", O_RDONLY) = 9</p/t.dart>',
+    ];
+    expect(openedIn(trace, '/p'), {
+      '/sdk/dartvm',
+      '/p/data/a.txt',
+      '/p/data',
+      '/usr/bin/iverilog',
+      '/tmp/s/x.sv',
+      '/p/tool/run.sh',
+    });
+  });
+
   test('the files that passed are read from the report of a run', () {
     final report = File('${package.path}/report.json')
       ..writeAsStringSync([
