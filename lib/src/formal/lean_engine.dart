@@ -13,9 +13,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:rohd/src/formal/lean_project.dart';
 import 'package:rohd/src/utilities/result_store.dart';
-import 'package:rohd/src/utilities/sha256.dart';
 
 /// Something Lean reported about text added to a [LeanSession]: the line it
 /// concerns, counted from the start of that text, whether it is an error
@@ -389,7 +389,7 @@ class LeanLedger {
         ..writeln(files[module]!.readAsStringSync());
     }
     return '-- Checked with libraries and toolchain '
-        '${sha256(contents.toString())}.';
+        '${sha256.convert(utf8.encode(contents.toString()))}.';
   }
 
   /// Whether the check that is the Lean file [text] is recorded: as having

@@ -8,7 +8,6 @@
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
 
 import 'package:rohd/rohd.dart';
-import 'package:rohd/src/utilities/sha256.dart';
 import 'package:test/test.dart';
 
 /// One bit operation on two inputs, as a submodule with a definition.
@@ -62,21 +61,6 @@ Future<ModuleFingerprints> _fingerprints(Module module) async {
 }
 
 void main() {
-  test('SHA-256 gives the standard results', () {
-    expect(sha256(''),
-        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
-    expect(sha256('abc'),
-        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
-    // 56 bytes, so that the length does not fit in the same block.
-    expect(sha256('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'),
-        '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1');
-    expect(sha256('a' * 1000000),
-        'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0');
-    // Two bytes for one character.
-    expect(sha256('é'),
-        '4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c');
-  });
-
   test('the same hardware has the same fingerprints, whatever it is called',
       () async {
     final one = _Pair(Logic(width: 4), Logic(width: 4));

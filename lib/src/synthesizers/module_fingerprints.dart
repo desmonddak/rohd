@@ -7,9 +7,11 @@
 // 2026 November 27
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
 
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:rohd/rohd.dart';
 import 'package:rohd/src/synthesizers/systemverilog/systemverilog_synthesis_result.dart';
-import 'package:rohd/src/utilities/sha256.dart';
 
 /// Fingerprints of the definitions in the hierarchy of a built [Module].
 ///
@@ -51,6 +53,10 @@ class ModuleFingerprints {
           for (final result in _builder.synthesisResults)
             result.instanceTypeName: result
         };
+
+  /// The SHA-256 of [text], as 64 hexadecimal digits.
+  static String _hash(String text) =>
+      sha256.convert(utf8.encode(text)).toString();
 
   /// One module for each distinct definition in the hierarchy.
   List<Module> get definitions =>
@@ -97,7 +103,7 @@ class ModuleFingerprints {
     final type = _type(module);
     return type == null
         ? null
-        : _ports[type] ??= sha256('ports\n${_portsText(_results[type]!)}');
+        : _ports[type] ??= _hash('ports\n${_portsText(_results[type]!)}');
   }
 
   /// The fingerprint of [module] and everything below it. Null if [module]
@@ -109,7 +115,7 @@ class ModuleFingerprints {
     final type = _type(module);
     return type == null
         ? null
-        : _closed[type] ??= sha256('closed\n'
+        : _closed[type] ??= _hash('closed\n'
             '${_text(_results[type]!, (child) => closed(child) ?? '*')}');
   }
 
@@ -123,7 +129,7 @@ class ModuleFingerprints {
     final type = _type(module);
     return type == null
         ? null
-        : _open[type] ??= sha256('open\n'
+        : _open[type] ??= _hash('open\n'
             '${_text(_results[type]!, (child) => ports(child) ?? '*')}');
   }
 }
