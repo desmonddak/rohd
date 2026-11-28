@@ -71,9 +71,18 @@ class Explorer {
   final int maxPoints;
 
   /// Whether an error thrown by a constructor is its way of rejecting
-  /// arguments it does not support, and not a fault. By default, a
-  /// [RohdException].
+  /// arguments it does not support, and not a fault. By default,
+  /// [rejects].
   final bool Function(Object error) isRejection;
+
+  /// Whether [error] says that an argument is not supported: an
+  /// [ArgumentError], which names the fault as the argument's, or a
+  /// [RohdException]. A [RangeError] is not counted, although it is a kind
+  /// of [ArgumentError], because it is also what an index out of range
+  /// throws where no one meant to reject anything.
+  static bool rejects(Object error) =>
+      (error is ArgumentError && error is! RangeError) ||
+      error is RohdException;
 
   /// Whether to compare the generated SystemVerilog, in Icarus Verilog.
   final bool systemVerilog;
@@ -97,7 +106,7 @@ class Explorer {
       this.lean = true,
       this.leanLibrary = 'Rohd',
       this.progress})
-      : isRejection = isRejection ?? ((error) => error is RohdException);
+      : isRejection = isRejection ?? rejects;
 
   /// The sizes tried first: a number, a width and a length for every knob
   /// that the signature gives no default.

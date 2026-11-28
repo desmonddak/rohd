@@ -25,7 +25,8 @@ class KnobReport {
   /// The values at which the module was built.
   final List<Object> accepted = [];
 
-  /// The values the constructor rejected with an exception of its package.
+  /// The values the constructor rejected, by throwing an error that says
+  /// an argument is not supported.
   final List<Object> rejected = [];
 
   /// The values at which construction ended in any other error.
@@ -203,7 +204,8 @@ class ComponentReport {
   /// How many configurations were built.
   int built = 0;
 
-  /// How many the constructor rejected with an exception of its package.
+  /// How many the constructor rejected, by throwing an error that says an
+  /// argument is not supported.
   int rejected = 0;
 
   /// How many ended in another error.
@@ -265,8 +267,8 @@ class ComponentReport {
     }
     if (failed > 0 && failed >= built) {
       return 'Rejecting the configurations it does not support with an '
-          'exception of its package: $failed ended in another error, so what '
-          'it supports cannot be told from what breaks it.';
+          'ArgumentError: $failed ended in another error, so what it '
+          'supports cannot be told from what breaks it.';
     }
     final pending = outcomes[CheckOutcome.pending];
     if (pending != null) {
