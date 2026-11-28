@@ -55,6 +55,9 @@ class _Worker {
   var _checksAdded = 0;
   Future<void> _turn = Future.value();
 
+  /// How many additions have been asked for and are not finished.
+  int waiting = 0;
+
   /// The running session, restarted to import [imports] if it does not.
   Future<LeanSession> _importing(String lake, Set<String> imports) async {
     final current = session;
@@ -91,9 +94,18 @@ class _Worker {
 
   /// Adds the checks [sections] to the session after any given before,
   /// and completes with what Lean said about the definitions they share
-  /// and then about each.
-  Future<({List<LeanDiagnostic> shared, List<List<LeanDiagnostic>> each})> make(
-      String lake, List<LeanSection> sections) {
+  /// and then about each, and how long Lean took.
+  ///
+  /// With [limit], Lean is stopped if it takes longer: `abandoned` is then
+  /// true and nothing is known of the checks.
+  Future<
+      ({
+        List<LeanDiagnostic> shared,
+        List<List<LeanDiagnostic>> each,
+        Duration time,
+        bool abandoned
+      })> make(String lake, List<LeanSection> sections, {Duration? limit}) {
+    waiting++;
     final result = _turn.then((_) async {
       final lean = await _importing(lake, {
         for (final section in sections) ...LeanModel.sectionImports(section)
@@ -106,7 +118,22 @@ class _Worker {
         starts.add('\n'.allMatches(chunk.toString()).length);
         chunk.write(LeanModel.sectionBlock(section, 'Check${++_checksAdded}'));
       }
-      final reported = await lean.append(chunk.toString());
+      final watch = Stopwatch()..start();
+      final List<LeanDiagnostic> reported;
+      try {
+        final appended = lean.append(chunk.toString());
+        reported = await (limit == null ? appended : appended.timeout(limit));
+      } on TimeoutException {
+        // Lean cannot be interrupted, so the process is ended, and with it
+        // what it held.
+        await close();
+        return (
+          shared: const <LeanDiagnostic>[],
+          each: const <List<LeanDiagnostic>>[],
+          time: watch.elapsed,
+          abandoned: true
+        );
+      }
       final shared =
           reported.where((d) => d.line < starts.first && d.isError).toList();
       if (shared.isNotEmpty) {
@@ -124,9 +151,11 @@ class _Worker {
                     (index + 1 == starts.length || d.line < starts[index + 1]))
                   d
             ]
-        ]
+        ],
+        time: watch.elapsed,
+        abandoned: false
       );
-    });
+    }).whenComplete(() => waiting--);
     _turn = result.then<void>((_) {}, onError: (_) {});
     return result;
   }
@@ -153,6 +182,18 @@ LeanLedger get _ledger => _ledgerInstance ??= LeanLedger(leanProject);
 /// it from `tearDownAll` in every test file that makes Lean checks.
 Future<void> closeLeanSession() =>
     Future.wait([for (final worker in _workers) worker.close()]);
+
+/// What became of one check made by [LeanChecks.each]: whether Lean passed
+/// it, or null if it was abandoned at the time limit; whether that was known
+/// from the record without asking Lean; what Lean said against it; and how
+/// long Lean took.
+typedef LeanOutcome = ({
+  String name,
+  bool? passed,
+  bool reused,
+  String output,
+  Duration time
+});
 
 /// A batch of generated Lean models with the checks (theorems and `#guard`
 /// co-simulation tables) to make against them.
@@ -197,6 +238,10 @@ class LeanChecks {
 
   static final _sorry = RegExp('declaration uses .sorry.');
 
+  /// What is recorded of a check that [each] stopped at its time limit.
+  static final _abandoned =
+      RegExp(r'^Lean had not finished within (\d+) microseconds\.$');
+
   /// Makes every check that is not recorded as made, returning a nonzero
   /// exit code and what Lean said if any failed, or `null` when Lean is not
   /// installed.
@@ -219,7 +264,8 @@ class LeanChecks {
     for (final entry in _sections) {
       final text = _standalone(entry.section);
       final known = _ledger.lookup(text);
-      if (known == null) {
+      // A check that was stopped for want of time has no result.
+      if (known == null || _abandoned.hasMatch(known.output)) {
         unmade.add((section: entry.section, name: entry.name, text: text));
       } else if (!known.passed) {
         output.writeln(known.output);
@@ -266,6 +312,71 @@ class LeanChecks {
       }
     }
     return (exitCode: output.isEmpty ? 0 : 1, output: output.toString());
+  }
+
+  /// Makes each check by itself and gives what became of it, in the order
+  /// the checks were added, for a caller that reports results and is not a
+  /// test of them. Lean must be installed: see [findLake].
+  ///
+  /// What became of a check is recorded, and a check is not made again
+  /// while its text is the same. With [limit], a check on which Lean spends
+  /// longer is abandoned, and is tried again only when given at least twice
+  /// as long.
+  Future<List<LeanOutcome>> each({Duration? limit}) {
+    final lake = findLake();
+    if (lake == null) {
+      throw StateError('Lean (lake) executable not found.');
+    }
+    return Future.wait([
+      for (final entry in _sections)
+        () async {
+          final text = _standalone(entry.section);
+          final known = _ledger.lookup(text);
+          if (known != null) {
+            // What Lean made of this text it would make of it again. One
+            // it was stopped on is tried again only with much more time.
+            final stopped = _abandoned.firstMatch(known.output);
+            if (stopped == null ||
+                (limit != null &&
+                    limit.inMicroseconds < 2 * int.parse(stopped.group(1)!))) {
+              return (
+                name: entry.name,
+                passed: stopped != null ? null : known.passed,
+                reused: true,
+                output: known.output,
+                time: Duration.zero
+              );
+            }
+          }
+          final worker =
+              _workers.reduce((a, b) => b.waiting < a.waiting ? b : a);
+          final result = await worker.make(lake, [entry.section], limit: limit);
+          if (result.abandoned) {
+            final output = 'Lean had not finished within '
+                '${limit!.inMicroseconds} microseconds.';
+            _ledger.record(text, rejection: output);
+            return (
+              name: entry.name,
+              passed: null,
+              reused: false,
+              output: output,
+              time: result.time
+            );
+          }
+          final problems = [
+            for (final d in [...result.shared, ...result.each.first])
+              if (d.isError || _sorry.hasMatch(d.message)) d.message
+          ].join('\n');
+          _ledger.record(text, rejection: problems.isEmpty ? null : problems);
+          return (
+            name: entry.name,
+            passed: problems.isEmpty,
+            reused: false,
+            output: problems,
+            time: result.time
+          );
+        }()
+    ]);
   }
 
   /// Makes all checks, failing on any error or `sorry`.

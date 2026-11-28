@@ -271,8 +271,11 @@ class LeanSession {
         _diagnostics = params['diagnostics'] as List<dynamic>;
       }
     } else if (method != null && id != null) {
-      // A request from the worker to the server it takes this to be.
-      _send({'id': id, 'result': null});
+      // A request from the worker to the server it takes this to be, which
+      // may still arrive once the session is closed.
+      if (_failure == null) {
+        _send({'id': id, 'result': null});
+      }
     } else if (method == null && id is int) {
       _pending.remove(id)?.complete(message);
     }
