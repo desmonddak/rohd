@@ -148,13 +148,18 @@ void main() {
     final first = (await explorer().explore([signatures[1]])).single;
     final second = (await explorer().explore([signatures[1]])).single;
     expect(first.checks.any((check) => !check.reused), isTrue);
-    expect(second.checks, hasLength(first.checks.length));
-    final agreed = second.checks
-        .where((check) => check.outcome == CheckOutcome.agrees)
+    // How far a class is explored depends on how long building takes, so
+    // only the configurations checked in both runs are compared.
+    final before = {
+      for (final check in first.checks)
+        if (check.outcome == CheckOutcome.agrees) check.at
+    };
+    final again = second.checks
+        .where((check) =>
+            check.outcome == CheckOutcome.agrees && before.contains(check.at))
         .toList();
-    expect(agreed, isNotEmpty);
-    expect(agreed.every((check) => check.reused), isTrue);
-    expect(second.work, lessThan(first.work));
+    expect(again, isNotEmpty);
+    expect(again.every((check) => check.reused), isTrue);
   });
 
   test('what there is no time for is pending', () async {
