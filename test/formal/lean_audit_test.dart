@@ -32,14 +32,18 @@ void main() {
     expect(records, isNotEmpty,
         reason: 'Run the tests in test/formal first to record checks.');
     final wrong = <String>[];
+    final scratch = Directory.systemTemp.createTempSync('rohd_lean_audit_');
     var next = 0;
     Future<void> worker() async {
       while (next < records.length) {
-        final record = records[next++];
+        final index = next++;
+        final record = records[index];
+        final file = File('${scratch.path}/record_$index.lean')
+          ..writeAsStringSync(record.text);
         final result = await Process.run(
           lake,
-          ['env', 'lean', record.file.absolute.path],
-          workingDirectory: leanProjectDirectory.path,
+          ['env', 'lean', file.path],
+          workingDirectory: leanProject.directory.path,
           environment: {
             'PATH': '${File(lake).parent.path}:'
                 '${Platform.environment['PATH']}',
@@ -49,8 +53,9 @@ void main() {
         final passed = result.exitCode == 0 &&
             !RegExp('declaration uses .sorry.').hasMatch(output);
         if (passed != record.passed) {
-          wrong.add('${record.file.path} is recorded as '
-              '${record.passed ? 'passed' : 'rejected'}:\n$output');
+          wrong.add('A check recorded as '
+              '${record.passed ? 'passed' : 'rejected'} gave the other '
+              'result:\n${record.text}\n$output');
         }
       }
     }
@@ -59,6 +64,7 @@ void main() {
       for (var i = 0; i < (Platform.numberOfProcessors ~/ 2).clamp(1, 16); i++)
         worker()
     ]);
+    scratch.deleteSync(recursive: true);
     expect(wrong, isEmpty, reason: wrong.join('\n'));
   }, timeout: Timeout.none);
 }

@@ -14,31 +14,12 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:rohd/src/formal/lean_project.dart';
+import 'package:rohd/src/utilities/result_store.dart';
 
 /// Something Lean reported about text added to a [LeanSession]: the line it
 /// concerns, counted from the start of that text, whether it is an error
 /// rather than a warning, and the message.
 typedef LeanDiagnostic = ({int line, bool isError, String message});
-
-/// A 64-bit FNV-1a hash of [text] as 16 hexadecimal digits, computed in two
-/// 32-bit halves so that it is the same on every platform.
-String leanTextHash(String text) {
-  int mul(int a, int b) =>
-      ((a & 0xffff) * b + ((((a >>> 16) * b) & 0xffff) << 16)) & 0xffffffff;
-  const prime = 0x01000193;
-  var low = 0x811c9dc5;
-  var high = 0x9747b28c;
-  final units = text.codeUnits;
-  for (var i = 0; i < units.length; i++) {
-    final unit = units[i];
-    low = mul(low ^ (unit & 0xff), prime);
-    low = mul(low ^ (unit >>> 8), prime);
-    high = mul(high ^ ((unit + i) & 0xff), prime);
-    high = mul(high ^ ((unit >>> 8) ^ ((i >>> 8) & 0xff)), prime);
-  }
-  return high.toRadixString(16).padLeft(8, '0') +
-      low.toRadixString(16).padLeft(8, '0');
-}
 
 /// One document open in a Lean file worker, to which Lean text is added at
 /// the end.
@@ -307,39 +288,23 @@ class LeanSession {
 /// about a check that differs in any way, and each record can be checked
 /// again by running Lean on it. The text begins with a line naming the
 /// version of Lean and the contents of the hand-written libraries, so that
-/// changing either sets every record aside.
+/// changing either sets every record aside. The records are a [ResultStore]
+/// of the kind `lean`.
 class LeanLedger {
-  /// Where the records are kept.
-  final Directory directory;
+  final ResultStore _store;
 
   /// A line of Lean, beginning every record, that differs whenever the
   /// version of Lean or a hand-written file of the project differs.
   final String stamp;
 
-  /// The record for the Lean [project], kept in [directory], by default
-  /// [defaultDirectory].
-  LeanLedger(LeanProject project, {Directory? directory})
-      : directory = directory ?? defaultDirectory(project),
+  /// The record for the Lean [project], kept under [root] or else
+  /// [ResultStore.defaultRoot].
+  LeanLedger(LeanProject project, {Directory? root})
+      : _store = ResultStore('lean', root: root),
         stamp = _stamp(project.sources);
 
-  /// Where records are kept unless a directory is given: `ROHD_LEAN_CACHE`,
-  /// else `rohd/lean` under `XDG_CACHE_HOME`, else `~/.cache/rohd/lean`,
-  /// and, where there is no home directory, inside [project].
-  static Directory defaultDirectory(LeanProject project) {
-    final environment = Platform.environment;
-    final override = environment['ROHD_LEAN_CACHE'];
-    if (override != null && override.isNotEmpty) {
-      return Directory(override);
-    }
-    final cache = environment['XDG_CACHE_HOME'];
-    if (cache != null && cache.isNotEmpty) {
-      return Directory('$cache/rohd/lean');
-    }
-    final home = environment['HOME'] ?? environment['USERPROFILE'];
-    return home != null && home.isNotEmpty
-        ? Directory('$home/.cache/rohd/lean')
-        : Directory('${project.directory.path}/.lake/rohd_proved');
-  }
+  /// Where the records are kept.
+  Directory get directory => _store.directory;
 
   static String _stamp(List<Directory> libraries) {
     // The hand-written files: not Lake's outputs, and not generated models.
@@ -371,60 +336,25 @@ class LeanLedger {
       }
     }
     return '-- Checked with libraries and toolchain '
-        '${leanTextHash(contents.toString())}.';
+        '${ResultStore.hash(contents.toString())}.';
   }
-
-  File _file(String text, String kind) =>
-      File('${directory.path}/${leanTextHash(text)}.$kind');
 
   /// Whether the check that is the Lean file [text] is recorded: as having
   /// passed (`passed` is true), or as having been rejected in the way a
   /// test expected, with what Lean said. Null if there is no record of
   /// exactly [text].
-  ({bool passed, String output})? lookup(String text) {
-    final record = _file(text, 'lean');
-    if (!record.existsSync() || record.readAsStringSync() != text) {
-      return null;
-    }
-    final rejection = _file(text, 'rejected');
-    return rejection.existsSync()
-        ? (passed: false, output: rejection.readAsStringSync())
-        : (passed: true, output: '');
-  }
+  ({bool passed, String output})? lookup(String text) => _store.lookup(text);
 
   /// Records that the check [text] passed, or with [rejection] that it was
   /// rejected as expected with that output.
-  void record(String text, {String? rejection}) {
-    directory.createSync(recursive: true);
-    void write(File file, String contents) {
-      // Renaming is atomic, so tests running at once never read a part.
-      File('${file.path}.$pid.tmp')
-        ..writeAsStringSync(contents)
-        ..renameSync(file.path);
-    }
-
-    final rejected = _file(text, 'rejected');
-    if (rejection != null) {
-      write(rejected, rejection);
-    } else if (rejected.existsSync()) {
-      rejected.deleteSync();
-    }
-    write(_file(text, 'lean'), text);
-  }
+  void record(String text, {String? rejection}) =>
+      _store.record(text, passed: rejection == null, output: rejection ?? '');
 
   /// Every recorded check made with the present libraries and toolchain:
-  /// its file, and whether it is recorded as passed.
-  List<({File file, bool passed})> get records => !directory.existsSync()
-      ? const []
-      : [
-          for (final file in directory.listSync().whereType<File>())
-            if (file.path.endsWith('.lean') &&
-                file.readAsStringSync().startsWith(stamp))
-              (
-                file: file,
-                passed: !File('${file.path.substring(0, file.path.length - 4)}'
-                        'rejected')
-                    .existsSync(),
-              )
-        ];
+  /// its text, and whether it is recorded as passed.
+  List<({String text, bool passed})> get records => [
+        for (final record in _store.records)
+          if (record.text.startsWith(stamp))
+            (text: record.text, passed: record.result.passed)
+      ];
 }

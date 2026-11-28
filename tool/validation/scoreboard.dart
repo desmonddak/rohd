@@ -23,17 +23,17 @@ class _Area {
 
 String _seconds(int milliseconds) => (milliseconds / 1000).toStringAsFixed(0);
 
-/// The directory of Lean checks recorded for this user; see `LeanLedger`.
-Directory _leanRecord() {
+/// Where results are recorded for this user; see `ResultStore`.
+Directory _resultStore() {
   final environment = Platform.environment;
-  final override = environment['ROHD_LEAN_CACHE'];
+  final override = environment['ROHD_CACHE'];
   if (override != null && override.isNotEmpty) {
     return Directory(override);
   }
   final cache = environment['XDG_CACHE_HOME'];
   return Directory(cache != null && cache.isNotEmpty
-      ? '$cache/rohd/lean'
-      : '${environment['HOME']}/.cache/rohd/lean');
+      ? '$cache/rohd'
+      : '${environment['HOME']}/.cache/rohd');
 }
 
 void main(List<String> arguments) {
@@ -132,27 +132,39 @@ void main(List<String> arguments) {
     wallMilliseconds += last;
   }
 
-  final record = _leanRecord();
-  var records = 0;
-  var recordBytes = 0;
-  if (record.existsSync()) {
-    for (final file in record.listSync().whereType<File>()) {
-      if (file.path.endsWith('.lean')) {
-        records++;
+  // Records by kind of check: lean, icarus, verilator, systemc, ...
+  final recorded = <String, ({int count, int bytes})>{};
+  final store = _resultStore();
+  if (store.existsSync()) {
+    for (final kind in store.listSync().whereType<Directory>()) {
+      var count = 0;
+      var bytes = 0;
+      for (final file in kind.listSync().whereType<File>()) {
+        if (file.path.endsWith('.gz')) {
+          count++;
+          bytes += file.lengthSync();
+        }
       }
-      recordBytes += file.lengthSync();
+      recorded[kind.uri.pathSegments.lastWhere((s) => s.isNotEmpty)] =
+          (count: count, bytes: bytes);
     }
   }
+  final recordedText = recorded.isEmpty
+      ? 'none'
+      : (recorded.entries.toList()..sort((a, b) => a.key.compareTo(b.key)))
+          .map((e) => '${e.key} ${e.value.count} '
+              '(${(e.value.bytes / 1e6).toStringAsFixed(1)} MB)')
+          .join(', ');
 
   stdout
     ..writeln('| ${label.isEmpty ? logs.join(' ') : label} '
         '| ${passed + failed + skipped} | $passed | $failed | $skipped '
         '| ${_seconds(testMilliseconds)} s | ${_seconds(loadMilliseconds)} s '
         '| ${(wallMilliseconds / 60000).toStringAsFixed(1)} min '
-        '| $records, ${(recordBytes / 1e6).toStringAsFixed(1)} MB |')
+        '| $recordedText |')
     ..writeln()
     ..writeln('Columns: run | tests | passed | failed | skipped | test time '
-        '| loading | wall | Lean checks recorded')
+        '| loading | wall | results recorded')
     ..writeln()
     ..writeln('| Area | Tests | Test time |')
     ..writeln('| --- | --- | --- |');
