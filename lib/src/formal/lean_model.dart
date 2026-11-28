@@ -683,10 +683,10 @@ for replaced by what the contract says it behaves as, if each meets it. -/
 theorem ${was}_is_$topName
 ${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}   $state${_binders(top)} :
     ${claims.join(' ∧\n    ')} := by
-  ${claims.length < 2 ? '' : 'refine ⟨${List.filled(claims.length, '?_').join(', ')}⟩ <;> '}simp only [${[
+  ${claims.length < 2 ? '' : 'refine ⟨${List.filled(claims.length, '?_').join(', ')}⟩ <;> '}(simp only [${[
       ...unfold,
       ...hypotheses.keys
-    ].join(', ')}]
+    ].join(', ')}] <;> rfl)
 ''';
   }
 

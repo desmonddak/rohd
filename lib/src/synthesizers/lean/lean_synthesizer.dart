@@ -172,12 +172,24 @@ class LeanSynthesizer extends Synthesizer {
   /// two-state and four-state models of a design can be used together.
   final bool fourState;
 
+  /// Whether the values worked out on the way to an output are called
+  /// `t`, `t_0` and so on, and not after the signals that hold them.
+  ///
+  /// The names of signals inside a module often hold the name it was given
+  /// where it was placed, so two modules that are the same hardware differ
+  /// in them, and so do their definitions. With this they are one
+  /// definition, and what is proved of one is proved of the other. The
+  /// names of ports and of registers are kept, being what theorems are
+  /// stated with.
+  final bool plainLocals;
+
   /// Creates a synthesizer emitting Lean 4 models.
   LeanSynthesizer({
     this.library = 'Rohd',
     this.invalidConstantsAsZero = false,
     this.genericWidths = false,
     this.fourState = false,
+    this.plainLocals = false,
   });
 
   /// The Lean module defining four-state vectors.
@@ -249,7 +261,8 @@ class LeanSynthesizer extends Synthesizer {
       library: library,
       invalidConstantsAsZero: invalidConstantsAsZero,
       genericWidths: genericWidths,
-      fourState: fourState);
+      fourState: fourState,
+      plainLocals: plainLocals);
 
   /// Whether [module] is modeled inline inside its parent rather than as a
   /// separate Lean definition.
@@ -966,7 +979,7 @@ class _LeanModuleBuilder {
     if (_isAtom(expr)) {
       return expr;
     }
-    final name = _scope.unique(_sanitize(hint));
+    final name = _scope.unique(synth.plainLocals ? 't' : _sanitize(hint));
     final dependent = _dependsOnInputs(expr);
     _lets.add(_Let('let $name := $expr', inputDependent: dependent));
     if (dependent) {

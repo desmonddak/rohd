@@ -68,6 +68,24 @@ class _Total extends Module {
   }
 }
 
+/// Inverts twice, through a signal called after where it was placed.
+class _Placed extends Module {
+  _Placed(Logic a, {required super.name})
+      : super(definitionName: 'ContractPlaced') {
+    a = addInput('a', a, width: a.width);
+    addOutput('y', width: a.width) <= ~(~a).named('${name}_inverted');
+  }
+}
+
+class _TwoPlaced extends Module {
+  _TwoPlaced(Logic a) : super(name: 'two', definitionName: 'ContractTwo') {
+    a = addInput('a', a, width: a.width);
+    addOutput('y', width: a.width) <=
+        _Placed(_Placed(a, name: 'first').output('y'), name: 'second')
+            .output('y');
+  }
+}
+
 /// Gives what it was given, a cycle later.
 abstract class _Delay extends Module {
   late final Logic clk;
@@ -236,6 +254,18 @@ void main() {
     final alone = await _models(_NativeSum.new, 'Mean');
     final child = alone.hardware.definitions.first;
     expect(child.name, 'ContractNativeSum_${child.contentHash}');
+  });
+
+  test('with plain names, the same hardware placed twice is one definition',
+      () async {
+    final two = _TwoPlaced(Logic(width: _width));
+    await two.build();
+    expect(LeanModel(two).definitions, hasLength(3));
+    final plain =
+        LeanModel(two, synthesizer: LeanSynthesizer(plainLocals: true));
+    expect(plain.definitions, hasLength(2));
+    expect(plain.definitions.first.inner, contains('let t := ~~~a'));
+    expect(plain.definitions.first.inner, isNot(contains('first_inverted')));
   });
 
   test('what a contract cannot stand for is refused', () async {
