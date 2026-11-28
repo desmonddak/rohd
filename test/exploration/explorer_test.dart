@@ -145,8 +145,15 @@ void main() {
   });
 
   test('a second run finds its checks known', () async {
-    final first = (await explorer().explore([signatures[1]])).single;
-    final second = (await explorer().explore([signatures[1]])).single;
+    Future<ComponentReport> exploreWith(String sourceKey) async =>
+        (await explorer()
+                .explore([signatures[1]], simulationSources: sourceKey))
+            .single;
+
+    final first = await exploreWith('Tally source v1');
+    final second = await exploreWith('Tally source v1');
+    expect(first.reusedStimuli, 0);
+    expect(second.reusedStimuli, greaterThan(0));
     expect(first.checks.any((check) => !check.reused), isTrue);
     // How far a class is explored depends on how long building takes, so
     // only the configurations checked in both runs are compared.
@@ -160,6 +167,11 @@ void main() {
         .toList();
     expect(again, isNotEmpty);
     expect(again.every((check) => check.reused), isTrue);
+
+    final changed = await exploreWith('Tally source v2');
+    expect(changed.reusedStimuli, 0);
+    // The independently keyed backend may still reuse identical vectors.
+    expect(changed.checks.any((check) => check.reused), isTrue);
   });
 
   test('what there is no time for is pending', () async {

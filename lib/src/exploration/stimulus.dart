@@ -9,9 +9,12 @@
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:rohd/rohd.dart';
+import 'package:rohd/src/utilities/result_store.dart';
 import 'package:rohd/src/utilities/simcompare.dart';
 
 /// Inputs applied to a module in ROHD's simulation, and the outputs it
@@ -45,7 +48,52 @@ class Stimulus {
   /// The inputs taken to be clocks.
   final Set<String> clocks;
 
-  Stimulus._(this.module, this.kind, this.clocks);
+  /// Whether the reference simulation was replayed from the result store.
+  final bool reused;
+
+  Stimulus._(this.module, this.kind, this.clocks, {this.reused = false});
+
+  String _encode() => jsonEncode({
+        'kind': kind,
+        'clocks': clocks.toList(),
+        'records': [
+          for (final record in records)
+            [
+              for (final ports in [record.inputs, record.outputs])
+                {
+                  for (final port in ports.entries)
+                    port.key: port.value.toString(includeWidth: false)
+                }
+            ]
+        ]
+      });
+
+  static Stimulus _decode(Module module, String text) {
+    final json = jsonDecode(text) as Map<String, dynamic>;
+    final result = Stimulus._(module, json['kind'] as String,
+        (json['clocks'] as List).cast<String>().toSet(),
+        reused: true);
+    Map<String, LogicValue> values(Object? raw, Map<String, Logic> ports) {
+      final bits = raw! as Map<String, dynamic>;
+      return {
+        for (final port in ports.entries)
+          port.key: switch (bits[port.key]) {
+            final String value when value.length == port.value.width =>
+              value.isEmpty ? LogicValue.empty : LogicValue.ofString(value),
+            _ => throw FormatException(
+                'Cached stimulus has the wrong width for ${port.key}.')
+          }
+      };
+    }
+
+    for (final row in (json['records'] as List).cast<List<dynamic>>()) {
+      result.records.add((
+        inputs: values(row[0], module.inputs),
+        outputs: values(row[1], module.outputs),
+      ));
+    }
+    return result;
+  }
 
   static final _clockName =
       RegExp(r'^(clk|clock)|(clk|clock)$|_(clk|clock)_', caseSensitive: false);
@@ -178,6 +226,13 @@ class Stimulus {
   /// bits in all, and otherwise [samples] of them. With one, the module is
   /// run for [cycles] cycles. The same [seed] gives the same inputs.
   ///
+  /// With [reuseKey], a hit returns the recorded observations without
+  /// driving inputs or advancing the simulator. The caller must supply a
+  /// stable identity of the construction, Dart simulation code, and any
+  /// external inputs it uses. The closed RTL fingerprint alone does not
+  /// identify custom Dart behavior. Omit the key for nondeterministic or
+  /// otherwise untracked models.
+  ///
   /// Throws [StateError] if the module holds state and has no clock that
   /// could be found, or is clocked in a way that cycles of one clock do not
   /// model ([unmodelled]).
@@ -186,29 +241,75 @@ class Stimulus {
       int everyBits = 10,
       int samples = 96,
       int cycles = 48,
-      int seed = 1}) async {
-    final random = Random(seed);
-    final inputs = module.inputs;
+      int seed = 1,
+      String? reuseKey}) async {
     if (clk != null) {
       final why = unmodelled(module, clk);
       if (why != null) {
         throw StateError('$why A trace of cycles of one clock does not model '
             'that.');
       }
-      final stimulus = Stimulus._(module, 'a trace from reset', {
-        for (final entry in inputs.entries)
+    } else if (holdsState(module)) {
+      throw StateError('It holds state and none of its inputs is named as a '
+          'clock.');
+    }
+
+    final clocks = {
+      if (clk != null)
+        for (final entry in module.inputs.entries)
           if (entry.value.width == 1 &&
               _clockName.hasMatch(entry.key) &&
               entry.value.srcConnection != null &&
               identical(entry.value.srcConnection!.srcConnection, clk))
             entry.key
-      });
+    };
+    final fingerprint =
+        reuseKey == null ? null : ModuleFingerprints(module).closed(module);
+    final key = fingerprint == null
+        ? null
+        : jsonEncode([
+            'ROHD stimulus 1',
+            reuseKey,
+            Platform.version,
+            Platform.operatingSystem,
+            fingerprint,
+            clk != null,
+            clocks.toList(),
+            everyBits,
+            samples,
+            cycles,
+            seed,
+            for (final ports in [module.inputs, module.outputs])
+              [
+                for (final port in ports.entries)
+                  [
+                    port.key,
+                    port.value.width,
+                    if (_fixed(port.value)) '${port.value.srcConnection!.value}'
+                  ]
+              ]
+          ]);
+    final store = key == null ? null : ResultStore('exploration-stimulus');
+    final known = key == null ? null : store!.lookup(key);
+    if (known != null && known.passed) {
+      return _decode(module, known.output);
+    }
+    final result =
+        await _apply(module, clk, clocks, everyBits, samples, cycles, seed);
+    if (key != null && result.records.isNotEmpty) {
+      store!.record(key, output: result._encode());
+    }
+    return result;
+  }
+
+  static Future<Stimulus> _apply(Module module, Logic? clk, Set<String> clocks,
+      int everyBits, int samples, int cycles, int seed) async {
+    final random = Random(seed);
+    final inputs = module.inputs;
+    if (clk != null) {
+      final stimulus = Stimulus._(module, 'a trace from reset', clocks);
       await stimulus._run(clk, cycles, random);
       return stimulus;
-    }
-    if (holdsState(module)) {
-      throw StateError('It holds state and none of its inputs is named as a '
-          'clock.');
     }
 
     final ports = [

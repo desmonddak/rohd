@@ -231,6 +231,10 @@ class ComponentReport {
   /// How long the checks that were not known from an earlier run took.
   Duration work = Duration.zero;
 
+  /// How many configurations reused their ROHD stimulus instead of
+  /// running the Dart simulator again.
+  int reusedStimuli = 0;
+
   /// A report on the class [name] of [library].
   ComponentReport(this.name, this.library);
 
@@ -306,6 +310,7 @@ class ComponentReport {
         'suggestion': suggestion,
         'elaborationMilliseconds': elaboration.inMilliseconds,
         'workMilliseconds': work.inMilliseconds,
+        'reusedStimuli': reusedStimuli,
       };
 
   /// A report as [toJson] wrote it.
@@ -320,7 +325,8 @@ class ComponentReport {
           ..failed = json['failed'] as int
           ..elaboration =
               Duration(milliseconds: json['elaborationMilliseconds'] as int)
-          ..work = Duration(milliseconds: json['workMilliseconds'] as int);
+          ..work = Duration(milliseconds: json['workMilliseconds'] as int)
+          ..reusedStimuli = json['reusedStimuli'] as int? ?? 0;
     report.partOf.addAll(strings(json['partOf']));
     report.parts.addAll(strings(json['parts']));
     report.findings.addAll(strings(json['findings']));
@@ -443,6 +449,9 @@ class ComponentReport {
         ..writeln('| Time | ${_seconds(elaboration)} building '
             'configurations, ${_seconds(work)} on checks not known from an '
             'earlier run |');
+      if (reusedStimuli > 0) {
+        page.writeln('| ROHD stimuli reused | $reusedStimuli |');
+      }
     }
     page
       ..writeln('| What would show most | $suggestion |')

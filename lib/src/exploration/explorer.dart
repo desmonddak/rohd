@@ -131,15 +131,22 @@ class Explorer {
   /// Each of [examples] builds an instance of some class, and is named for
   /// the report. A class that could not be built from its signature is
   /// examined through the first example that is an instance of it.
+  ///
+  /// Set [simulationSources] only for deterministic signatures whose
+  /// builder, simulator code and external inputs are identified by that
+  /// key. Only the ROHD observations at the exact configuration are
+  /// reused; each backend still checks its own evidence. Examples are not
+  /// eligible for this lookup.
   Future<List<ComponentReport>> explore(List<ModuleSignature> signatures,
-      {Map<String, Module Function()> examples = const {}}) async {
+      {Map<String, Module Function()> examples = const {},
+      String? simulationSources}) async {
     final lake = lean ? findLake() : null;
     final components = [
       for (final signature in signatures) _Component(signature)
     ];
     for (final component in components) {
       progress?.call(component.report.name);
-      await _fromSignature(component, lake);
+      await _fromSignature(component, lake, simulationSources);
     }
 
     final byName = {
@@ -214,7 +221,8 @@ class Explorer {
 
   /// Builds configurations of the class of [component] from its signature,
   /// divides them into regions, and examines one of each.
-  Future<void> _fromSignature(_Component component, String? lake) async {
+  Future<void> _fromSignature(
+      _Component component, String? lake, String? simulationSources) async {
     final signature = component.signature;
     final report = component.report;
     final watch = Stopwatch()..start();
@@ -529,8 +537,39 @@ class Explorer {
               .module,
           lake,
           at: _describe(examine.point),
-          role: examine.role);
+          role: examine.role,
+          stimulusKey: simulationSources == null
+              ? null
+              : _stimulusKey(
+                  simulationSources, signature, examine.point, sizes));
     }
+  }
+
+  static String? _stimulusKey(String sources, ModuleSignature signature,
+      Map<String, Object> point, (int, int, int) sizes) {
+    final settings = <String, Object>{};
+    for (final path in point.keys.toList()..sort()) {
+      final value = point[path]!;
+      switch (value) {
+        case int() || bool() || String():
+          settings[path] = value;
+        case Enum():
+          final index = signature.knobs[path]?.choices.indexOf(value) ?? -1;
+          if (index < 0) {
+            return null;
+          }
+          settings[path] = [index];
+        default:
+          return null; // No stable representation of this argument.
+      }
+    }
+    return jsonEncode([
+      sources,
+      signature.library,
+      signature.name,
+      [sizes.$1, sizes.$2, sizes.$3],
+      settings,
+    ]);
   }
 
   static Object _anyValue(Knob knob, Random random) => switch (knob.kind) {
@@ -546,7 +585,7 @@ class Explorer {
   /// on them, unless the time for [component] is used up.
   Future<void> _examine(
       _Component component, Module Function() build, String? lake,
-      {required String at, required String role}) async {
+      {required String at, required String role, String? stimulusKey}) async {
     final report = component.report;
     CheckReport note(String what, String stimulus, CheckOutcome outcome,
         {String detail = ''}) {
@@ -577,29 +616,31 @@ class Explorer {
       final clk = Stimulus.attachClock(module);
       await module.build();
       report.parts.addAll(_classesWithin(module));
-      stimulus = await Stimulus.apply(module, clk: clk);
+      if (module.outputs.isEmpty) {
+        note('Simulation', '', CheckOutcome.notApplicable,
+            detail: 'It has no outputs.');
+        return;
+      }
+      final bits = [...module.inputs.values, ...module.outputs.values]
+          .fold(0, (sum, port) => sum + port.width);
+      if (bits > _widestCompared) {
+        note('Simulation', '', CheckOutcome.notApplicable,
+            detail: 'Its ports have $bits bits in all, more than the '
+                '$_widestCompared that are compared here.');
+        return;
+      }
+      stimulus = await Stimulus.apply(module, clk: clk, reuseKey: stimulusKey);
       // Whatever goes wrong in simulating it is reported and not raised.
       // ignore: avoid_catches_without_on_clauses
     } catch (error) {
       note('Simulation', '', CheckOutcome.notApplicable, detail: _brief(error));
-      component.spent += watch.elapsed;
       return;
     } finally {
       await Simulator.reset();
+      component.spent += watch.elapsed;
     }
-    component.spent += watch.elapsed;
-    if (module.outputs.isEmpty) {
-      note('Simulation', '', CheckOutcome.notApplicable,
-          detail: 'It has no outputs.');
-      return;
-    }
-    final bits = [...module.inputs.values, ...module.outputs.values]
-        .fold(0, (sum, port) => sum + port.width);
-    if (bits > _widestCompared) {
-      note('Simulation', '', CheckOutcome.notApplicable,
-          detail: 'Its ports have $bits bits in all, more than the '
-              '$_widestCompared that are compared here.');
-      return;
+    if (stimulus.reused) {
+      report.reusedStimuli++;
     }
     final applied = '${stimulus.kind}, ${stimulus.records.length} '
         '${stimulus.clocks.isEmpty ? 'of them' : 'cycles'}';

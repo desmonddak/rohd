@@ -10,8 +10,11 @@
 @TestOn('vm')
 library;
 
+import 'dart:io';
+
 import 'package:rohd/rohd.dart';
 import 'package:rohd/src/exploration/stimulus.dart';
+import 'package:rohd/src/utilities/result_store.dart';
 import 'package:rohd/src/utilities/simcompare.dart';
 import 'package:test/test.dart';
 
@@ -113,6 +116,49 @@ void main() {
         everyElement(1));
   });
 
+  test('reuse preserves unknown bits and invalidates on Dart or RTL changes',
+      () async {
+    final root = Directory.systemTemp.createTempSync('rohd_stimulus_reuse_');
+    ResultStore.rootOverride = root;
+    addTearDown(() {
+      ResultStore.rootOverride = null;
+      root.deleteSync(recursive: true);
+    });
+
+    var drives = 0;
+    Future<Stimulus> apply(String code, LogicValue value,
+        {bool invertedRtl = false}) async {
+      final module = _BehavioralBit(Logic(), value, () => drives++,
+          invertedRtl: invertedRtl);
+      await module.build();
+      final stimulus = await Stimulus.apply(module, reuseKey: code);
+      return stimulus;
+    }
+
+    List<List<Map<String, LogicValue>>> rows(Stimulus observations) => [
+          for (final row in observations.records) [row.inputs, row.outputs]
+        ];
+    final first = await apply('dart-v1', LogicValue.z);
+    expect(first.records.map((row) => row.outputs['y']),
+        everyElement(LogicValue.z));
+    final made = drives;
+    expect(made, greaterThan(0));
+    final warm = await apply('dart-v1', LogicValue.z);
+    expect(warm.reused, isTrue);
+    expect(rows(warm), rows(first));
+    expect(drives, made);
+
+    final changedCode = await apply('dart-v2', LogicValue.one);
+    expect(changedCode.reused, isFalse);
+    expect(changedCode.records.map((row) => row.outputs['y']),
+        everyElement(LogicValue.one));
+    expect(drives, greaterThan(made));
+
+    final changedRtl =
+        await apply('dart-v2', LogicValue.one, invertedRtl: true);
+    expect(changedRtl.reused, isFalse);
+  });
+
   test('state with no clock to be found is refused', () async {
     final module = _Unclocked(Logic(), Logic());
     expect(Stimulus.attachClock(module), isNull);
@@ -120,6 +166,27 @@ void main() {
     expect(Stimulus.holdsState(module), isTrue);
     expect(() => Stimulus.apply(module), throwsStateError);
   });
+}
+
+/// Its RTL stays fixed when its Dart-side behavior changes.
+class _BehavioralBit extends Module with SystemVerilog {
+  final bool invertedRtl;
+
+  _BehavioralBit(Logic value, LogicValue reply, void Function() observed,
+      {required this.invertedRtl})
+      : super(definitionName: 'BehavioralBit') {
+    final input = addInput('a', value);
+    final output = addOutput('y')..put(reply);
+    input.glitch.listen((_) {
+      observed();
+      output.put(reply);
+    });
+  }
+
+  @override
+  String definitionVerilog(String definitionType) =>
+      'module $definitionType(input a, output y); '
+      'assign y = ${invertedRtl ? '~a' : 'a'}; endmodule';
 }
 
 /// A flop whose clock is not named as one.
