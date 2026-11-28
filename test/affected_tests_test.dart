@@ -20,6 +20,15 @@ import 'package:test/test.dart';
 
 import '../tool/validation/affected_tests.dart';
 
+/// Whether there is a program called [name].
+bool _has(String name) {
+  try {
+    return Process.runSync(name, ['--version']).exitCode == 0;
+  } on ProcessException {
+    return false;
+  }
+}
+
 void main() {
   late Directory package;
   late Directory records;
@@ -142,18 +151,14 @@ void main() {
     final before = await keys();
     expect(await changed(before), isEmpty);
 
-    // The test that reads a file could read any, so it depends on every
-    // file as it is written and is affected by every change.
-    const reader = 'test/reader_test.dart';
-
     // The body of a function that one test reaches through another.
     write('lib/src/carry.dart', 'int carry() => 1;\n');
-    expect(await changed(before), {'test/adder_test.dart', reader});
+    expect(await changed(before), {'test/adder_test.dart'});
     write('lib/src/carry.dart', 'int carry() => 0;\n');
 
     // A comment and the layout are not code.
     write('lib/src/carry.dart', '// Nothing carried.\nint carry()  =>\n 0;\n');
-    expect(await changed(before), {reader});
+    expect(await changed(before), isEmpty);
 
     // An extension is named by using it.
     write('lib/src/shifter.dart', '''
@@ -163,7 +168,7 @@ extension Doubling on int {
   int get doubled => shift(this);
 }
 ''');
-    expect(await changed(before), {'test/shifter_test.dart', reader});
+    expect(await changed(before), {'test/shifter_test.dart'});
   });
 
   test('a new name in a library that is only imported changes every key',
@@ -175,30 +180,166 @@ extension Doubling on int {
     expect(await changed(before), hasLength(3));
   });
 
-  test('a test whose code can reach any file depends on every file', () async {
+  test('a test depends on the files that its code names', () async {
     final before = await keys();
-    expect(before['test/reader_test.dart'], contains('every file '));
-    expect(before['test/adder_test.dart'], isNot(contains('every file ')));
+    const reader = 'test/reader_test.dart';
+    expect(before[reader], contains('read data/vectors.txt '));
+    expect(before[reader], isNot(contains('every file ')));
     write('data/other.txt', 'changed\n');
+    expect(await changed(before), isEmpty);
+    write('data/vectors.txt', '4 5 6\n');
+    expect(await changed(before), {reader});
+  });
+
+  test('text that a value follows names all that begins with it', () async {
+    write('test/reader_test.dart', r"""
+import 'package:sample/sample.dart';
+
+void main() {
+  for (final name in ['vectors']) {
+    read('data/$name.txt');
+    read('data/more/expected_$name.txt');
+  }
+}
+""");
+    write('data/more/expected_vectors.txt', '1\n');
+    write('data/more/notes.txt', 'unused\n');
+    final before = await keys();
+    write('data/more/expected_vectors.txt', '2\n');
+    expect(await changed(before), {'test/reader_test.dart'});
+    final after = await keys();
+    write('data/other.txt', 'changed\n');
+    expect(await changed(after), {'test/reader_test.dart'});
+  });
+
+  test('text that a value follows names only what begins with it', () async {
+    write('test/reader_test.dart', r"""
+import 'package:sample/sample.dart';
+
+void main() {
+  for (final name in ['vectors']) {
+    read('data/more/expected_$name.txt');
+  }
+}
+""");
+    write('data/more/expected_vectors.txt', '1\n');
+    write('data/more/notes.txt', 'unused\n');
+    final before = await keys();
+    write('data/more/notes.txt', 'changed\n');
+    write('data/other.txt', 'changed\n');
+    expect(await changed(before), isEmpty);
+    write('data/more/expected_vectors.txt', '2\n');
     expect(await changed(before), {'test/reader_test.dart'});
   });
 
-  test('with code that is trusted, a test depends on the files it names',
-      () async {
-    Future<String> key() async {
-      final sources = TestSources(package.path, trusted: {'rohd', 'sample'});
-      final file = '${sources.root}/test/reader_test.dart';
-      await sources.resolve([file]);
-      return sources.key(file);
-    }
+  test('a file that is named and is not there is in the key', () async {
+    write('test/reader_test.dart', """
+import 'package:sample/sample.dart';
 
-    final before = await key();
-    expect(before, isNot(contains('every file ')));
-    expect(before, contains('read data/vectors.txt '));
-    write('data/other.txt', 'changed\n');
-    expect(await key(), before);
-    write('data/vectors.txt', '4 5 6\n');
-    expect(await key(), isNot(before));
+void main() {
+  read('data/later.txt');
+}
+""");
+    final before = await keys();
+    expect(before['test/reader_test.dart'], contains('data/later.txt absent'));
+    write('data/later.txt', 'now\n');
+    expect(await changed(before), {'test/reader_test.dart'});
+  });
+
+  test('what a run leaves is in no key', () async {
+    write('test/reader_test.dart', r"""
+import 'package:sample/sample.dart';
+
+void main() {
+  read('tmp_test/${1}.txt');
+}
+""");
+    final before = await keys();
+    write('tmp_test/1.txt', 'left by a run\n');
+    expect(await changed(before), isEmpty);
+  });
+
+  test('what the version control ignores is in no key', () async {
+    void git(List<String> arguments) =>
+        Process.runSync('git', ['-C', package.path, ...arguments]);
+    git(['init', '-q']);
+    write('.gitignore', 'made/\n');
+    write('test/reader_test.dart', r"""
+import 'package:sample/sample.dart';
+
+void main() {
+  read('made/${1}.txt');
+  read('data/${1}.txt');
+}
+""");
+    final before = await keys();
+    write('made/1.txt', 'left by a run\n');
+    expect(await changed(before), isEmpty);
+    write('data/1.txt', 'a source, though not yet kept\n');
+    expect(await changed(before), {'test/reader_test.dart'});
+  }, skip: _has('git') ? false : 'There is no git.');
+
+  group('a test depends on every file if its code', () {
+    // Each with whether the code can find a file that it does not name.
+    const cases = {
+      'asks where it runs': ('Directory.current.listSync();', true),
+      'asks where the program is': ('Platform.script.toFilePath();', true),
+      'goes above a directory': ("File('data/vectors.txt').parent;", true),
+      'names the directory above': (r"File('data/../$main');", true),
+      'names where it runs': ("Directory('.').listSync();", true),
+      'runs a program that looks about': ("Process.runSync('bash', []);", true),
+      'runs a program it is handed': ('Process.runSync(given, []);', true),
+      'keeps how to run a program': ('final run = Process.runSync;', true),
+      'runs a tool that reads what it is given': (
+        "Process.runSync('iverilog', ['data/vectors.txt']);",
+        false
+      ),
+      'runs a tool named once': ('Process.runSync(tool, []);', false),
+      'runs each of some tools': (
+        "for (final each in ['iverilog', tool]) { Process.runSync(each, []); }",
+        false
+      ),
+      'runs each of some programs': (
+        "for (final each in ['iverilog', 'sh']) { Process.runSync(each, []); }",
+        true
+      ),
+      'runs what a getter works out': ('Process.runSync(worked, []);', true),
+      'writes the ends of a range': (r"File('made_${1}..${2}');", false),
+      'asks for the full path of what it names': (
+        "File('data/vectors.txt').absolute.readAsStringSync();",
+        false
+      ),
+      'runs a tool the environment may name': (
+        "Process.runSync(Platform.environment['CXX'] ?? tool, []);",
+        false
+      ),
+      'makes a place of its own': (
+        r"File('${Directory.systemTemp.path}/made.txt');",
+        false
+      ),
+      'splits text at a full stop': ("'a.b'.split('.');", false),
+    };
+    for (final MapEntry(key: what, value: (code, free)) in cases.entries) {
+      test(what, () async {
+        write('test/finder_test.dart', '''
+import 'dart:io';
+
+const tool = 'vvp';
+
+String get worked => tool;
+
+void main([String given = '']) {
+  $code
+}
+''');
+        final before = await keys();
+        expect(before['test/finder_test.dart']!.contains('every file '), free,
+            reason: before['test/finder_test.dart']);
+        write('data/other.txt', 'changed\n');
+        expect(
+            await changed(before), free ? {'test/finder_test.dart'} : isEmpty);
+      });
+    }
   });
 
   test('what a library names is remembered until it or its imports change',
