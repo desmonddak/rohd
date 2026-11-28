@@ -215,15 +215,20 @@ void main() {
               stages: stages, operation: op, invert: invert);
         });
 
+    // Compare complete replays rather than which checks fit a time budget.
     Future<ComponentReport> exploreWith(String source,
             {int limit = 12}) async =>
-        (await Explorer(lean: false, maxPoints: limit,
-                elaboration: const Duration(seconds: 30))
+        (await Explorer(
+                    lean: false,
+                    maxPoints: limit,
+                    elaboration: const Duration(seconds: 30),
+                    budget: const Duration(minutes: 5))
                 .explore([signature()], discoverySources: source))
             .single;
 
     final cold = await exploreWith('v1');
     expect(cold.reusedDiscovery, isFalse);
+    expect(cold.outcomes.keys, [CheckOutcome.agrees]);
     final coldRepresentatives =
         builds.sublist(builds.length - cold.checks.length);
     expect(coldRepresentatives.map((b) => b.$2).toSet(),
