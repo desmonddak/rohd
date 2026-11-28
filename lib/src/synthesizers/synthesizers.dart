@@ -5,6 +5,7 @@
 // Author: Max Korbel <max.korbel@intel.com>
 
 export 'lean/lean_synthesizer.dart';
+export 'module_fingerprints.dart';
 export 'netlist/netlist.dart';
 export 'synth_builder.dart';
 export 'synth_file_contents.dart';

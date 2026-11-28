@@ -160,6 +160,23 @@ class SystemVerilogSynthesisResult extends SynthesisResult {
         ),
       ]);
 
+  /// The parameters and ports of this definition as they are generated.
+  String get portsText => [_parameterString ?? '', _portsString].join('\n');
+
+  /// The contents of this definition as they are generated, without its
+  /// name and without the comments saying where each part came from, in
+  /// which [typeOf] gives the name of the definition that each submodule is
+  /// an instance of.
+  String contentsText(String Function(Module module) typeOf) =>
+      _verilogModuleContents(
+        typeOf,
+        _SvTraceHelper(
+          module,
+          _synthModuleDefinition,
+          embedSourceTraceComments: false,
+        ),
+      );
+
   /// Representation of all input port declarations in generated SV.
   Iterable<String> _verilogInputs() => _synthModuleDefinition.inputs
           .where((sig) => !_isOmittedZeroWidthSignal(sig))
