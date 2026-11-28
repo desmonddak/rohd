@@ -52,6 +52,15 @@ void main() {
       elaboration: const Duration(seconds: 30),
       budget: const Duration(seconds: 60));
 
+  test('an error that blames an argument is a rejection', () {
+    expect(Explorer.rejects(ArgumentError('Widths must match.')), isTrue);
+    expect(Explorer.rejects(UnsupportedException('Not supported.')), isTrue);
+    // What an index out of range throws, where nothing was meant.
+    expect(Explorer.rejects(RangeError.index(4, const [1, 2])), isFalse);
+    expect(Explorer.rejects(RangeError.range(0, 1, null)), isFalse);
+    expect(Explorer.rejects(StateError('Broken.')), isFalse);
+  });
+
   test('each class is built, divided into regions and checked', () async {
     final reports = await explorer().explore(signatures);
     expect(reports.map((report) => report.name),
