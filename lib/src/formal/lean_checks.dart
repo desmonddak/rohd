@@ -178,10 +178,13 @@ LeanLedger? _ledgerInstance;
 
 LeanLedger get _ledger => _ledgerInstance ??= LeanLedger(leanProject);
 
-/// Ends the Lean processes that the checks of this test file share. Call
-/// it from `tearDownAll` in every test file that makes Lean checks.
-Future<void> closeLeanSession() =>
-    Future.wait([for (final worker in _workers) worker.close()]);
+/// Ends the shared Lean processes and releases the current ledger without
+/// deleting its records. Call it from `tearDownAll` in tests that share a
+/// session across cases, or before changing the result store's root.
+Future<void> closeLeanSession() async {
+  await Future.wait([for (final worker in _workers) worker.close()]);
+  _ledgerInstance = null;
+}
 
 /// What became of one check made by [LeanChecks.each]: whether Lean passed
 /// it, or null if it was abandoned at the time limit; whether that was known

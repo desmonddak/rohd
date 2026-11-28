@@ -157,12 +157,16 @@ class LeanModel {
   /// made by [abstracted].
   final LeanModel? abstracts;
 
-  /// The submodules of [top] that this model replaces by what their
-  /// contracts say they behave as.
+  /// The submodules replaced by their contracts. These are direct children
+  /// of [top] unless recursive abstraction was requested.
   final List<LeanOpening> opened;
 
   /// The name given to each definition, by its name at synthesis.
-  final Map<String, String> _finalNames = {};
+  final Map<String, String> _finalNames;
+
+  /// Both versions of each intermediate definition rebuilt in a recursive
+  /// abstraction. The link opens their wiring, not the contracted leaves.
+  final Set<String> _nestedUnfold;
 
   /// Generates the Lean model for [top], which must already be built, using
   /// [synthesizer] (defaulting to a [LeanSynthesizer] with default options).
@@ -180,7 +184,9 @@ class LeanModel {
       List<LeanOpening> opened = const [],
       List<LeanDefinition> standing = const [],
       bool asChild = false})
-      : opened = List.unmodifiable(opened) {
+      : opened = List.unmodifiable(opened),
+        _finalNames = {},
+        _nestedUnfold = const {} {
     final standIns = <Module, LeanStandIn>{
       for (final opening in opened)
         opening.module: (name: opening.name, reference: opening.reference?.top)
@@ -237,6 +243,16 @@ class LeanModel {
         defs.where((d) => reachable.contains(d.name) && listed.add(d.name)));
   }
 
+  LeanModel._fromNested(LeanModel hardware, this.synthesizer,
+      List<LeanOpening> cuts, Set<String> unfold, List<LeanDefinition> resolved)
+      : top = hardware.top,
+        abstracts = hardware,
+        opened = List.unmodifiable(cuts),
+        _finalNames = hardware._finalNames,
+        _nestedUnfold = Set.unmodifiable(unfold) {
+    definitions = List.unmodifiable(resolved);
+  }
+
   static int _mul32(int a, int b) =>
       ((a & 0xffff) * b + ((((a >>> 16) * b) & 0xffff) << 16)) & 0xffffffff;
 
@@ -262,6 +278,12 @@ class LeanModel {
   /// applies to is replaced by what the contract says it behaves as,
   /// named [name].
   ///
+  /// By default only direct children are considered. With [recursive],
+  /// descend through the generated combinational definitions until a
+  /// contract matches. Shared definitions are visited once. The search
+  /// does not descend through stateful children. Pass all contracts together
+  /// on the hardware model rather than on a previous abstraction.
+  ///
   /// What is proved of it is proved once for every choice of those
   /// submodules. It holds of this model, the hardware itself, given
   /// [linkCheck] and that each submodule here meets its contract, which
@@ -272,26 +294,22 @@ class LeanModel {
   /// outputs in a cycle are the same from corresponding states, and the
   /// next states correspond.
   Future<LeanModel> abstracted(List<LeanContract> contracts,
-      {String? name}) async {
+      {String? name, bool recursive = false}) async {
     if (synthesizer.genericWidths || synthesizer.fourState) {
       throw LeanSynthesisException(
           'A contract cannot yet stand for a submodule in a four-state '
           'model or one with symbolic widths (${top.definitionName}).');
+    }
+    if (recursive && abstracts != null) {
+      throw LeanSynthesisException('Apply recursive contracts to the hardware '
+          'model, not to an existing abstraction ($topName).');
     }
     // What a synthesizer has learned of a module is of the module as it
     // was modeled, and this models the top again with other things in it.
     final own = synthesizer.copy();
     final opened = <LeanOpening>[];
     final standing = <String, LeanDefinition>{};
-    for (final submodule in top.subModules) {
-      if (!own.generatesDefinition(submodule)) {
-        continue;
-      }
-      final contract =
-          contracts.where((c) => c.appliesTo(submodule)).firstOrNull;
-      if (contract == null) {
-        continue;
-      }
+    Future<LeanOpening> open(Module submodule, LeanContract contract) async {
       final build = contract.reference;
       if (build == null) {
         if (LeanSynthesizer.isSequential(submodule)) {
@@ -302,13 +320,12 @@ class LeanModel {
         }
         final written = _written(submodule, contract, own);
         standing.putIfAbsent(written.name, () => written);
-        opened.add((
+        return (
           module: submodule,
           contract: contract,
           name: written.name,
           reference: null
-        ));
-        continue;
+        );
       }
       final reference = build(submodule);
       String ports(Map<String, Logic> of) =>
@@ -355,15 +372,98 @@ class LeanModel {
       for (final definition in model.definitions) {
         standing.putIfAbsent(definition.name, () => definition);
       }
-      opened.add((
+      return (
         module: submodule,
         contract: contract,
         name: model.topName,
         reference: model
-      ));
+      );
     }
-    return LeanModel._(top, own, name ?? '${topName}_FromContracts',
-        abstracts: this, opened: opened, standing: standing.values.toList());
+
+    final title = name ?? '${topName}_FromContracts';
+    if (!recursive) {
+      for (final submodule in top.subModules) {
+        if (!own.generatesDefinition(submodule)) {
+          continue;
+        }
+        final contract =
+            contracts.where((c) => c.appliesTo(submodule)).firstOrNull;
+        if (contract != null) {
+          opened.add(await open(submodule, contract));
+        }
+      }
+      return LeanModel._(top, own, title,
+          abstracts: this, opened: opened, standing: standing.values.toList());
+    }
+
+    final original = {for (final d in definitions) d.name: d};
+    final rewritten = <String, LeanDefinition>{};
+    final unfold = <String>{};
+
+    Future<LeanDefinition> visit(LeanDefinition before,
+        {bool root = false}) async {
+      final known = rewritten[before.name];
+      if (known != null) {
+        return known;
+      }
+      final standIns = <Module, LeanStandIn>{};
+      for (final submodule in before.result.instanceNames.keys) {
+        final contract =
+            contracts.where((c) => c.appliesTo(submodule)).firstOrNull;
+        if (contract != null) {
+          final cut = await open(submodule, contract);
+          opened.add(cut);
+          standIns[submodule] = (name: cut.name, reference: cut.reference?.top);
+        } else if (!LeanSynthesizer.isSequential(submodule)) {
+          final child = original[definitionNameOf(submodule)]!;
+          final after = await visit(child);
+          if (!identical(child, after)) {
+            standIns[submodule] = (name: after.name, reference: null);
+          }
+        }
+      }
+      if (standIns.isEmpty && !root) {
+        return rewritten[before.name] = before;
+      }
+
+      final result = LeanSynthesisResult(
+          before.result.module, before.result.synthNameOf, own,
+          standIns: standIns);
+      final hash = _contentHash(
+          result.resolve(LeanSynthesisResult.selfToken, _finalNames));
+      final name = root
+          ? LeanSynthesizer.sanitizeIdentifier(title)
+          : 'FromContracts_$hash';
+      // Unchanged edges keep their hardware definitions, even if a different
+      // occurrence of that definition was opened elsewhere.
+      final after = LeanDefinition._(
+          result, name, result.resolve(name, _finalNames), [
+        for (final c in result.childSynthNames) _finalNames[c]!,
+        for (final submodule in result.instanceNames.keys)
+          if (standIns[submodule] case final standIn?) standIn.name,
+      ], hash);
+      if (!root) {
+        unfold.addAll([before.name, after.name]);
+        standing[after.name] = after;
+      }
+      return rewritten[before.name] = after;
+    }
+
+    final root = await visit(topDefinition, root: true);
+    final available = {...original, ...standing, root.name: root};
+    final listed = <String>{};
+    final resolved = <LeanDefinition>[];
+    void list(LeanDefinition definition) {
+      if (listed.add(definition.name)) {
+        for (final child in definition.children) {
+          list(available[child]!);
+        }
+        resolved.add(definition);
+      }
+    }
+
+    list(root);
+    return LeanModel._fromNested(this, own, opened, unfold, resolved);
   }
 
   /// The definition that is what the terms of [contract] say [submodule]
@@ -423,7 +523,7 @@ class LeanModel {
       (throw LeanSynthesisException(
           '${submodule.name} is not used in $topName.'));
 
-  /// The name of the definition of [submodule], a module beneath [top].
+  /// The name of the hardware definition of [submodule] beneath [top].
   String definitionNameOf(Module submodule) =>
       _finalNames[topDefinition.result.synthNameOf(submodule)]!;
 
@@ -598,7 +698,7 @@ theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.nam
     final closed = _closed;
     final declarations = <String, String>{};
     final hypotheses = <String, String>{};
-    final unfold = <String>{};
+    final unfold = <String>{..._nestedUnfold};
     final assumed = <String>{};
     for (final opening in opened) {
       final child = closed.definitionNameOf(opening.module);

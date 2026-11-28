@@ -167,6 +167,20 @@ class _Mean extends Module {
   }
 }
 
+class _NestedMean extends Module {
+  _NestedMean(Logic clk, Logic a, Logic b,
+      _Summer Function(Logic a, Logic b) summer)
+      : super(definitionName: 'ContractNestedMean') {
+    clk = addInput('clk', clk);
+    a = addInput('a', a, width: a.width);
+    b = addInput('b', b, width: b.width);
+    final mean = _Mean(a, b, summer);
+    final placed = _Placed(mean.output('mean'), name: 'result_passthrough');
+    addOutput('mean', width: a.width) <= flop(clk, placed.output('y'));
+    addOutput('odd') <= mean.output('odd');
+  }
+}
+
 final _adds = LeanContract('Adds',
     appliesTo: (module) => module is _Summer,
     outputs: (module) => {'sum': 'addWide a b'},
@@ -220,12 +234,11 @@ void main() {
   });
 
   tearDown(() async {
+    await closeLeanSession();
     ResultStore.rootOverride = null;
     records.deleteSync(recursive: true);
     await Simulator.reset();
   });
-
-  tearDownAll(closeLeanSession);
 
   test('a model from contracts does not depend on what meets them', () async {
     final native = await _models(_NativeSum.new, 'Mean');
@@ -375,6 +388,67 @@ void main() {
         'Mean_Link': true,
         'ContractWrongSum_Meets_Adds': false,
       });
+    });
+
+    test('a nested replacement reuses the parent claim but checks its leaf',
+        () async {
+      if (findLake() == null) {
+        return;
+      }
+      Future<LeanModel> model(_Summer Function(Logic, Logic) summer) async {
+        final dut = _NestedMean(
+            Logic(), Logic(width: _width), Logic(width: _width), summer);
+        await dut.build();
+        return LeanModel(dut, name: 'NestedMean');
+      }
+
+      Future<LeanChecks> checks(LeanModel hardware) async {
+        final opened = await hardware.abstracted([_adds], recursive: true);
+        expect(opened.opened.single.module, isA<_Summer>());
+        expect(
+            hardware.top.subModules,
+            isNot(contains(opened.opened.single.module)));
+        final t = opened.topName;
+        return LeanChecks()
+          ..add(opened, '''
+theorem ${t}_nextMean (s : $t.State) (clk : BitVec 1) (a b : BitVec $_width) :
+    ($t.out ($t.step s clk a b) clk a b).mean =
+      BitVec.extractLsb' 1 $_width (addWide a b) ∧
+    ($t.out s clk a b).odd = BitVec.extractLsb' 0 1 (a ^^^ b) := by
+  ${opened.bvDecideTactic()}
+''', suffix: 'Claim')
+          ..addContractChecks(opened);
+      }
+
+      final native = await model(_NativeSum.new);
+      expect((await native.abstracted([_adds])).opened, isEmpty);
+      final first = await (await checks(native)).each();
+      expect(first.map((outcome) => outcome.passed), everyElement(isTrue),
+          reason: first.map((outcome) => outcome.output).join('\n'));
+
+      final carrySave = await model(_CarrySaveSum.new);
+      expect(carrySave.topDefinition.contentHash,
+          isNot(native.topDefinition.contentHash));
+      final second = await (await checks(carrySave)).each();
+      expect(second.map((outcome) => outcome.passed), everyElement(isTrue),
+          reason: second.map((outcome) => outcome.output).join('\n'));
+      expect({
+        for (final outcome in second) outcome.name: outcome.reused,
+      }, {
+        'NestedMean_FromContracts_Claim': true,
+        'NestedMean_Link': false,
+        'ContractCarrySaveSum_Meets_Adds': false,
+      });
+
+      final wrong = await (await checks(await model(_WrongSum.new))).each();
+      expect({
+        for (final outcome in wrong) outcome.name: outcome.passed,
+      }, {
+        'NestedMean_FromContracts_Claim': true,
+        'NestedMean_Link': true,
+        'ContractWrongSum_Meets_Adds': false,
+      });
+      expect(wrong.last.output, contains('counterexample'));
     });
 
     /// The checks that the total with [summer] grows by what it is given.
