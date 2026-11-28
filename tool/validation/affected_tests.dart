@@ -177,12 +177,13 @@ class TestSources {
     ['yosys', '-V'],
   ];
 
-  /// Settings in the environment that change no result: where records are
-  /// kept and how much is done at once, and where programs are looked for,
-  /// which matters only through the tools found.
+  /// Settings in the environment whose values are in no key: where records
+  /// are kept and how much is done at once, where programs are looked for,
+  /// which matters only through the tools found, and where the program
+  /// runs, which code that reads it can find any file from.
   static const _indifferent = {
     'ROHD_CACHE', 'ROHD_IGNORE_CACHE', 'ROHD_LEAN_WORKERS', 'PATH', 'HOME', //
-    'USERPROFILE', 'XDG_CACHE_HOME',
+    'USERPROFILE', 'XDG_CACHE_HOME', 'PWD', 'OLDPWD', 'INIT_CWD',
   };
 
   /// The sources of the package at [root], whose packages have been
