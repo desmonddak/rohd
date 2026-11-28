@@ -142,9 +142,14 @@ class LeanModel {
       final hash = _contentHash(
           result.resolve(LeanSynthesisResult.selfToken, finalNames));
       final suffix = this.synthesizer.definitionSuffix;
+      // By the name the module gives its definition, and not the one it is
+      // given beside others of that name in this design, so that a
+      // definition is called the same under every top.
+      final own =
+          LeanSynthesizer.sanitizeIdentifier(result.module.definitionName);
       final finalName = isTop
           ? LeanSynthesizer.sanitizeIdentifier('${name ?? synthName}$suffix')
-          : '$synthName${suffix}_$hash';
+          : '$own${suffix}_$hash';
       finalNames[synthName] = finalName;
       defs.add(LeanDefinition._(
         result,
