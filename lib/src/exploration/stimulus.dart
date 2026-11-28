@@ -13,6 +13,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:rohd/rohd.dart';
 import 'package:rohd/src/utilities/result_store.dart';
 import 'package:rohd/src/utilities/simcompare.dart';
@@ -51,7 +52,15 @@ class Stimulus {
   /// Whether the reference simulation was replayed from the result store.
   final bool reused;
 
+  /// Identity of a cacheable stimulus's key and exact recorded observations.
+  /// Unkeyed simulations have no recorded identity.
+  String? get recordFingerprint => _recordFingerprint;
+  String? _recordFingerprint;
+
   Stimulus._(this.module, this.kind, this.clocks, {this.reused = false});
+
+  static String _fingerprint(String key, String observations) =>
+      sha256.convert(utf8.encode('$key\x00$observations')).toString();
 
   String _encode() => jsonEncode({
         'kind': kind,
@@ -292,12 +301,15 @@ class Stimulus {
     final store = key == null ? null : ResultStore('exploration-stimulus');
     final known = key == null ? null : store!.lookup(key);
     if (known != null && known.passed) {
-      return _decode(module, known.output);
+      return _decode(module, known.output)
+        .._recordFingerprint = _fingerprint(key!, known.output);
     }
     final result =
         await _apply(module, clk, clocks, everyBits, samples, cycles, seed);
     if (key != null && result.records.isNotEmpty) {
-      store!.record(key, output: result._encode());
+      final observations = result._encode();
+      store!.record(key, output: observations);
+      result._recordFingerprint = _fingerprint(key, observations);
     }
     return result;
   }

@@ -182,6 +182,93 @@ void main() {
     expect(report.suggestion, contains('pending'));
   });
 
+  test('discovery skips the sweep but replays the exact representatives',
+      () async {
+    final builds = <(int, ChainOperation, bool)>[];
+    ModuleSignature signature() =>
+        ModuleSignature('Chain', 'test.dart', (args) {
+          final stages = args.number('stages');
+          if (stages <= 0) {
+            throw ArgumentError.value(stages, 'stages');
+          }
+          final op = args.choice('op', ChainOperation.values);
+          final invert = args.pick('mode', const {'01': false, '02': true});
+          builds.add((stages, op, invert));
+          return Chain(Logic(width: 3),
+              stages: stages, operation: op, invert: invert);
+        });
+
+    Future<ComponentReport> exploreWith(String source,
+            {int limit = 12}) async =>
+        (await Explorer(lean: false, maxPoints: limit,
+                elaboration: const Duration(seconds: 30))
+                .explore([signature()], discoverySources: source))
+            .single;
+
+    final cold = await exploreWith('v1');
+    expect(cold.reusedDiscovery, isFalse);
+    final coldRepresentatives =
+        builds.sublist(builds.length - cold.checks.length);
+    expect(coldRepresentatives.map((b) => b.$2).toSet(),
+        ChainOperation.values.toSet());
+    expect(builds.length, greaterThan(coldRepresentatives.length));
+
+    builds.clear();
+    final warm = await exploreWith('v1');
+    expect(warm.reusedDiscovery, isTrue);
+    expect(warm.built, cold.built);
+    expect(warm.regions.map((r) => r.toJson()),
+        cold.regions.map((r) => r.toJson()));
+    expect(warm.knobs['mode']!.accepted, ['01', '02']);
+    expect(builds, coldRepresentatives);
+    expect(warm.checks.map((c) => (c.at, c.outcome)),
+        cold.checks.map((c) => (c.at, c.outcome)));
+    expect(warm.checks, everyElement(
+        isA<CheckReport>().having((c) => c.reused, 'reused', isTrue)));
+
+    expect((await exploreWith('v2')).reusedDiscovery, isFalse);
+    expect((await exploreWith('v1', limit: 6)).reusedDiscovery, isFalse);
+  });
+
+  test('a discovery stopped by time is not replayed', () async {
+    final explorer = Explorer(
+        lean: false, budget: Duration.zero, elaboration: Duration.zero);
+    for (var run = 0; run < 2; run++) {
+      final report = (await explorer.explore(
+          [signatures[1]], discoverySources: 'timed Tally')).single;
+      expect(report.fromSignature, isTrue);
+      expect(report.reusedDiscovery, isFalse);
+    }
+  });
+
+  test('Lean translation replay requires its authoritative passing record',
+      () async {
+    if (findLake() == null) {
+      markTestSkipped('Lean (lake) executable not found.');
+      return;
+    }
+    Future<ComponentReport> runOne() async => (await Explorer(
+            maxPoints: 1,
+            budget: const Duration(seconds: 30),
+            systemVerilog: false)
+            .explore([signatures[1]], simulationSources: 'Tally observation'))
+        .single;
+
+    final first = await runOne();
+    expect(first.checks.single.outcome, CheckOutcome.agrees);
+    expect(first.reusedLeanTranslations, 0);
+    final cached = await runOne();
+    expect(cached.checks.single.reused, isTrue);
+    expect(cached.reusedLeanTranslations, 1);
+    ResultStore('lean').directory.deleteSync(recursive: true);
+
+    final rechecked = await runOne();
+    expect(rechecked.reusedStimuli, 1);
+    expect(rechecked.reusedLeanTranslations, 0);
+    expect(rechecked.checks.single.reused, isFalse);
+    expect(rechecked.checks.single.outcome, CheckOutcome.agrees);
+  });
+
   test('the reports are written, and read again', () async {
     final reports = await explorer().explore([signatures[1], signatures[2]]);
     final directory = Directory('${records.path}/reports');

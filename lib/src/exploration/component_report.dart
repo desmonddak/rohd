@@ -228,12 +228,19 @@ class ComponentReport {
   /// How long building configurations took.
   Duration elaboration = Duration.zero;
 
+  /// Whether the configuration sweep and regions are from a recorded run.
+  bool reusedDiscovery = false;
+
   /// How long the checks that were not known from an earlier run took.
   Duration work = Duration.zero;
 
   /// How many configurations reused their ROHD stimulus instead of
   /// running the Dart simulator again.
   int reusedStimuli = 0;
+
+  /// How many Lean checks found their exact passing artifact without
+  /// translating the module again.
+  int reusedLeanTranslations = 0;
 
   /// A report on the class [name] of [library].
   ComponentReport(this.name, this.library);
@@ -309,8 +316,10 @@ class ComponentReport {
         'findings': findings,
         'suggestion': suggestion,
         'elaborationMilliseconds': elaboration.inMilliseconds,
+        'reusedDiscovery': reusedDiscovery,
         'workMilliseconds': work.inMilliseconds,
         'reusedStimuli': reusedStimuli,
+        'reusedLeanTranslations': reusedLeanTranslations,
       };
 
   /// A report as [toJson] wrote it.
@@ -325,19 +334,27 @@ class ComponentReport {
           ..failed = json['failed'] as int
           ..elaboration =
               Duration(milliseconds: json['elaborationMilliseconds'] as int)
+          ..reusedDiscovery = json['reusedDiscovery'] as bool? ?? false
           ..work = Duration(milliseconds: json['workMilliseconds'] as int)
-          ..reusedStimuli = json['reusedStimuli'] as int? ?? 0;
+          ..reusedStimuli = json['reusedStimuli'] as int? ?? 0
+          ..reusedLeanTranslations =
+              json['reusedLeanTranslations'] as int? ?? 0;
     report.partOf.addAll(strings(json['partOf']));
     report.parts.addAll(strings(json['parts']));
     report.findings.addAll(strings(json['findings']));
     for (final knob in (json['knobs'] as List).cast<Map<String, dynamic>>()) {
-      // Values are kept as they were written: numbers again where they
-      // were numbers.
+      final kind = knob['kind'] as String;
+      // A choice can have a numeric-looking label, such as "01".
+      Object valueOf(String value) => switch (kind) {
+            'number' || 'width' || 'length' => int.tryParse(value) ?? value,
+            'toggle' => bool.tryParse(value) ?? value,
+            _ => value,
+          };
       List<Object> values(String key) => [
-            for (final value in strings(knob[key])) int.tryParse(value) ?? value
+            for (final value in strings(knob[key])) valueOf(value)
           ];
       report.knobs[knob['path'] as String] = KnobReport(
-          knob['path'] as String, knob['kind'] as String, knob['start'])
+          knob['path'] as String, kind, valueOf(knob['start'] as String))
         ..accepted.addAll(values('accepted'))
         ..rejected.addAll(values('rejected'))
         ..failed.addAll(values('failed'));
@@ -451,6 +468,12 @@ class ComponentReport {
             'earlier run |');
       if (reusedStimuli > 0) {
         page.writeln('| ROHD stimuli reused | $reusedStimuli |');
+      }
+      if (reusedDiscovery) {
+        page.writeln('| Configuration discovery | reused |');
+      }
+      if (reusedLeanTranslations > 0) {
+        page.writeln('| Lean translations reused | $reusedLeanTranslations |');
       }
     }
     page
@@ -584,6 +607,10 @@ class ComponentReport {
           '${reports.fold(0, (sum, report) => sum + report.regions.length)} |')
       ..writeln('| Configurations built | '
           '${reports.fold(0, (sum, report) => sum + report.built)} |');
+    final reusedDiscovery = count((report) => report.reusedDiscovery);
+    if (reusedDiscovery > 0) {
+      page.writeln('| Classes with recorded discovery | $reusedDiscovery |');
+    }
     for (final outcome in CheckOutcome.values) {
       page.writeln('| Checks: ${outcome.text} | ${checks(outcome)} |');
     }

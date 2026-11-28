@@ -266,6 +266,13 @@ class LeanChecks {
     return '${_ledger.stampFor(contents)}\n$contents';
   }
 
+  /// The exact stamped Lean text used by the ledger for this single check.
+  String get standaloneText => _standalone(_sections.single.section);
+
+  /// Whether this previously prepared check is still recorded as passed
+  /// under the current libraries and toolchain.
+  static bool hasCurrentPass(String text) => _ledger.hasCurrentPass(text);
+
   static final _sorry = RegExp('declaration uses .sorry.');
 
   /// What is recorded of a check that [each] stopped at its time limit.

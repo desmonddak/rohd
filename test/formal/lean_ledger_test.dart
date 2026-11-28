@@ -75,14 +75,21 @@ void main() {
 
   test('only the checks that still stand are listed', () {
     var records = ledger();
-    for (final check in [alone, dependent]) {
-      records.record('${records.stampFor(check)}\n$check');
+    final checks = [
+      for (final check in [alone, dependent])
+        '${records.stampFor(check)}\n$check'
+    ];
+    for (final text in checks) {
+      records.record(text);
+      expect(records.hasCurrentPass(text), isTrue);
     }
     expect(records.records, hasLength(2));
 
     source('Mine/Used.lean').writeAsStringSync('def used := 3\n');
     records = ledger();
     expect(records.records.single.text, endsWith(alone));
+    expect(records.hasCurrentPass(checks.first), isTrue);
+    expect(records.hasCurrentPass(checks.last), isFalse);
     expect(
         records.lookup('${records.stampFor(dependent)}\n$dependent'), isNull);
   });

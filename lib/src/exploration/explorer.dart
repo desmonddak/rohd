@@ -25,6 +25,14 @@ import 'package:rohd/src/exploration/stimulus.dart';
 import 'package:rohd/src/utilities/result_store.dart';
 import 'package:rohd/src/utilities/simcompare.dart';
 
+typedef _Sizes = (int, int, int);
+typedef _Representative = ({
+  String at,
+  String role,
+  Map<String, Object> point,
+});
+typedef _Discovery = ({_Sizes sizes, List<_Representative> points});
+
 /// Explores classes of [Module] with nothing from their authors but the
 /// classes, and reports what it finds of each.
 ///
@@ -137,16 +145,23 @@ class Explorer {
   /// key. Only the ROHD observations at the exact configuration are
   /// reused; each backend still checks its own evidence. Examples are not
   /// eligible for this lookup.
+  ///
+  /// With [discoverySources], completed signature sweeps can also reuse
+  /// their report and representative recipes. This identity must cover
+  /// the builders and rejection classification. The representatives are
+  /// still constructed and checked under this run's backend settings.
   Future<List<ComponentReport>> explore(List<ModuleSignature> signatures,
       {Map<String, Module Function()> examples = const {},
-      String? simulationSources}) async {
+      String? simulationSources,
+      String? discoverySources}) async {
     final lake = lean ? findLake() : null;
     final components = [
       for (final signature in signatures) _Component(signature)
     ];
     for (final component in components) {
       progress?.call(component.report.name);
-      await _fromSignature(component, lake, simulationSources);
+      await _fromSignature(
+          component, lake, simulationSources, discoverySources);
     }
 
     final byName = {
@@ -219,10 +234,99 @@ class Explorer {
   static final _wrongWidth =
       RegExp(r'(\w+) has the wrong width\. Expected (\d+) but found (\d+)');
 
-  /// Builds configurations of the class of [component] from its signature,
-  /// divides them into regions, and examines one of each.
-  Future<void> _fromSignature(
-      _Component component, String? lake, String? simulationSources) async {
+  Future<void> _fromSignature(_Component component, String? lake,
+      String? simulationSources, String? discoverySources) async {
+    final signature = component.signature;
+    final key = discoverySources == null
+        ? null
+        : jsonEncode([
+            'ROHD discovery 1',
+            discoverySources,
+            Platform.version,
+            Platform.operatingSystem,
+            signature.library,
+            signature.name,
+            elaboration.inMicroseconds,
+            maxPoints,
+          ]);
+    final store = key == null ? null : ResultStore('exploration-discovery');
+    final known = key == null ? null : store!.lookup(key);
+    final recorded = known?.passed ?? false;
+    final _Discovery discovery;
+    if (recorded) {
+      final saved = jsonDecode(known!.output) as Map<String, dynamic>;
+      final sizes = (saved['sizes'] as List).cast<int>();
+      discovery = (
+        sizes: (sizes[0], sizes[1], sizes[2]),
+        points: [
+          for (final recipe in (saved['points'] as List).cast<List<dynamic>>())
+            (
+              at: recipe[0] as String,
+              role: recipe[1] as String,
+              point: (recipe[2] as Map<String, dynamic>).cast<String, Object>(),
+            )
+        ],
+      );
+      component.report =
+          ComponentReport.fromJson(saved['report'] as Map<String, dynamic>)
+            ..elaboration = Duration.zero
+            ..reusedDiscovery = true;
+    } else {
+      final found = await _discover(component);
+      if (found == null) {
+        return;
+      }
+      discovery = found;
+      final report = component.report;
+      if (key != null &&
+          report.failed == 0 &&
+          report.elaboration < elaboration) {
+        final points = [
+          for (final p in discovery.points) _recordPoint(signature, p.point)
+        ];
+        if (points.every((p) => p != null)) {
+          final sizes = discovery.sizes;
+          store!.record(key, output: jsonEncode({
+            'sizes': [sizes.$1, sizes.$2, sizes.$3],
+            'report': report.toJson(),
+            'points': [
+              for (final (index, p) in discovery.points.indexed)
+                [p.at, p.role, points[index]!]
+            ],
+          }));
+        }
+      }
+    }
+
+    final (number, width, length) = discovery.sizes;
+    for (final p in discovery.points) {
+      final settings = simulationSources == null
+          ? null
+          : recorded
+              ? p.point
+              : _recordPoint(signature, p.point);
+      await _examine(
+          component,
+          () => recorded
+              ? signature.reconstruct(p.point,
+                  number: number, width: width, length: length)
+              : signature.construct(p.point,
+                  number: number, width: width, length: length).module,
+          lake,
+          at: p.at,
+          role: p.role,
+          stimulusKey: settings == null
+              ? null
+              : jsonEncode([
+                  simulationSources, signature.library, signature.name,
+                  [number, width, length], settings
+                ]));
+    }
+  }
+
+  /// Sweeps a signature and selects the smallest and edge points of each
+  /// observed region. Backend outcomes are not part of this discovery.
+  Future<_Discovery?> _discover(_Component component) async {
     final signature = component.signature;
     final report = component.report;
     final watch = Stopwatch()..start();
@@ -231,7 +335,7 @@ class Explorer {
         watch.elapsed < elaboration &&
         report.built + report.rejected + report.failed < maxPoints;
 
-    // The outcome of building at [point], with what each knob was.
+    // The outcome of building at a point, with what each knob was.
     Future<
         ({
           Map<String, Object>? built,
@@ -239,7 +343,7 @@ class Explorer {
           Object? error,
           bool rejected,
           NotSynthesizedException? obstacle
-        })> attempt(Map<String, Object> point, (int, int, int) sizes) async {
+        })> attempt(Map<String, Object> point, _Sizes sizes) async {
       try {
         final made = signature.construct(point,
             number: sizes.$1, width: sizes.$2, length: sizes.$3);
@@ -345,7 +449,7 @@ class Explorer {
         ..obstacle ??= 'no arguments made up for it were accepted'
             '${complaint == null ? '' : ': ${_brief(complaint)}'}'
         ..elaboration = watch.elapsed;
-      return;
+      return null;
     }
     report.how = 'from its signature';
 
@@ -518,35 +622,25 @@ class Explorer {
     }
 
     // The smallest of every region before the edges of any.
-    final toExamine = [
-      for (final (index, region) in regions.indexed)
-        (
-          role: '${index + 1}, its smallest',
-          point: region.representative.point
-        ),
-      for (final (index, region) in regions.indexed)
-        for (final edge in region.edges)
-          (role: '${index + 1}, an edge', point: edge.point),
-    ];
-    for (final examine in toExamine) {
-      await _examine(
-          component,
-          () => signature
-              .construct(examine.point,
-                  number: sizes.$1, width: sizes.$2, length: sizes.$3)
-              .module,
-          lake,
-          at: _describe(examine.point),
-          role: examine.role,
-          stimulusKey: simulationSources == null
-              ? null
-              : _stimulusKey(
-                  simulationSources, signature, examine.point, sizes));
-    }
+    return (
+      sizes: sizes,
+      points: [
+        for (final (index, region) in regions.indexed)
+          (
+            at: _describe(region.representative.point),
+            role: '${index + 1}, its smallest',
+            point: region.representative.point,
+          ),
+        for (final (index, region) in regions.indexed)
+          for (final edge in region.edges)
+            (at: _describe(edge.point), role: '${index + 1}, an edge',
+            point: edge.point),
+      ],
+    );
   }
 
-  static String? _stimulusKey(String sources, ModuleSignature signature,
-      Map<String, Object> point, (int, int, int) sizes) {
+  static Map<String, Object>? _recordPoint(
+      ModuleSignature signature, Map<String, Object> point) {
     final settings = <String, Object>{};
     for (final path in point.keys.toList()..sort()) {
       final value = point[path]!;
@@ -563,13 +657,7 @@ class Explorer {
           return null; // No stable representation of this argument.
       }
     }
-    return jsonEncode([
-      sources,
-      signature.library,
-      signature.name,
-      [sizes.$1, sizes.$2, sizes.$3],
-      settings,
-    ]);
+    return settings;
   }
 
   static Object _anyValue(Knob knob, Random random) => switch (knob.kind) {
@@ -704,6 +792,25 @@ class Explorer {
       try {
         final name = 'X${report.name}_'
             '${sha256.convert(utf8.encode(at)).toString().substring(0, 8)}';
+        final identity = stimulus.recordFingerprint;
+        final key = identity == null
+            ? null
+            : jsonEncode([
+                'ROHD exploration Lean 1', identity, leanLibrary, name
+              ]);
+        final store = key == null ? null : ResultStore('exploration-lean');
+        final prepared =
+            key != null && stimulus.reused ? store!.lookup(key) : null;
+        if (prepared != null &&
+            prepared.passed &&
+            LeanChecks.hasCurrentPass(prepared.output)) {
+          check
+            ..outcome = CheckOutcome.agrees
+            ..reused = true
+            ..time = watch.elapsed;
+          report.reusedLeanTranslations++;
+          return;
+        }
         LeanModel model;
         try {
           model = LeanModel(module,
@@ -727,6 +834,9 @@ class Explorer {
         component.spent += watch.elapsed;
         watch.stop();
         await _decide(component, check, checks);
+        if (key != null && check.outcome == CheckOutcome.agrees) {
+          store!.record(key, output: checks.standaloneText);
+        }
         // A module that cannot be translated is reported.
         // ignore: avoid_catches_without_on_clauses
       } catch (error) {
@@ -784,7 +894,7 @@ class Explorer {
 /// One class being explored.
 class _Component {
   final ModuleSignature signature;
-  final ComponentReport report;
+  ComponentReport report;
 
   /// The time spent on work that an earlier run had not done.
   Duration spent = Duration.zero;

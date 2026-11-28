@@ -125,11 +125,30 @@ class ModuleSignature {
       Map<String, Object> point,
       {int number = 4,
       int width = 8,
-      int length = 2}) {
+      int length = 2}) =>
+      _construct(point, number, width, length, recorded: false);
+
+  /// Reconstructs a point recorded by exploration of this exact builder.
+  ///
+  /// In a recorded point enum choices are encoded as a one-element list
+  /// containing their index in the choices supplied by the builder. A
+  /// recorded point must supply every knob the builder uses.
+  Module reconstruct(Map<String, Object> point,
+      {required int number, required int width, required int length}) {
+    final made = _construct(point, number, width, length, recorded: true);
+    if (made.point.length != point.length) {
+      throw StateError('Recorded $name point contains unused arguments.');
+    }
+    return made.module;
+  }
+
+  ({Module module, Map<String, Object> point}) _construct(
+      Map<String, Object> point, int number, int width, int length,
+      {required bool recorded}) {
     if (_build == null) {
       throw _obstacle!;
     }
-    final arguments = Arguments._(this, point, number, width, length);
+    final arguments = Arguments._(this, point, number, width, length, recorded);
     return (module: _build(arguments), point: arguments._used);
   }
 }
@@ -145,12 +164,13 @@ class Arguments {
   final int _number;
   final int _width;
   final int _length;
+  final bool _recorded;
 
   /// The value each knob met had.
   final Map<String, Object> _used = {};
 
-  Arguments._(
-      this._signature, this._point, this._number, this._width, this._length);
+  Arguments._(this._signature, this._point, this._number, this._width,
+      this._length, this._recorded);
 
   /// Names that a signal of one bit is given, whatever else is wide.
   static final _oneBit = RegExp(r'^(clk|clock|reset|rst|en|enable|valid|ready)$'
@@ -161,7 +181,18 @@ class Arguments {
   T _value<T extends Object>(String path, KnobKind kind, T otherwise,
       {Object? base, List<Object> choices = const []}) {
     _signature.knobs[path] ??= Knob._(path, kind, base: base, choices: choices);
-    final given = _point[path];
+    var given = _point[path];
+    if (_recorded) {
+      if (given case [final int index]
+          when index >= 0 && index < choices.length) {
+        given = choices[index];
+      }
+      if (given is! T ||
+          (kind == KnobKind.choice && !choices.contains(given))) {
+        throw StateError(
+            'Recorded ${_signature.name} point has no valid value for $path.');
+      }
+    }
     return _used[path] = given is T ? given : otherwise;
   }
 

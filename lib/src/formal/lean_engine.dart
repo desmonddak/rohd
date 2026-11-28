@@ -401,6 +401,11 @@ class LeanLedger {
   /// exactly [text].
   ({bool passed, String output})? lookup(String text) => _store.lookup(text);
 
+  /// Whether this stamped check still passes under this ledger's libraries
+  /// and toolchain, rather than merely having a record under some stamp.
+  bool hasCurrentPass(String text) =>
+      text.startsWith('${stampFor(text)}\n') && (lookup(text)?.passed ?? false);
+
   /// Records that the check [text] passed, or with [rejection] that it was
   /// rejected as expected with that output.
   void record(String text, {String? rejection}) =>
