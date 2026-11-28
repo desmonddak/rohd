@@ -15,12 +15,18 @@ class LeanSynthesisException extends RohdException {
   LeanSynthesisException(super.message);
 }
 
-/// What the users of a module may rely on: what each of its outputs is of
-/// its inputs.
+/// What the users of a module may rely on, as something simpler that it
+/// behaves as.
 ///
 /// A contract stands for every module that [appliesTo] accepts, so what is
 /// proved of a parent from the contracts of its submodules holds whichever
 /// modules are put there, once each is shown to meet its contract.
+///
+/// What a module behaves as is said in one of two ways. For a module
+/// without state, [outputs] gives each output as a Lean term over the
+/// inputs. For any module, [reference] builds another module with the same
+/// ports, which it is to match in every cycle: every output the same, from
+/// states that [stateMap] relates.
 class LeanContract {
   /// What the contract is called in the names of its checks.
   final String name;
@@ -30,7 +36,17 @@ class LeanContract {
 
   /// What each output of a module is, by the name of its port: a Lean term
   /// over the names of the input ports.
-  final Map<String, String> Function(Module module) outputs;
+  final Map<String, String> Function(Module module)? outputs;
+
+  /// A module that a module is to behave as, with ports of the same names
+  /// and widths. It need not have been built.
+  final Module Function(Module module)? reference;
+
+  /// The state of the [reference] that corresponds to a state `s` of a
+  /// module, as a Lean term, for a module with state. Without this, each
+  /// register of the reference is the register of the same name in the
+  /// module.
+  final String Function(Module module)? stateMap;
 
   /// The hand-written Lean modules that the terms need.
   final List<String> imports;
@@ -41,27 +57,31 @@ class LeanContract {
   /// The definitions in the terms that a proof unfolds.
   final List<String> specifications;
 
-  /// A contract called [name].
+  /// A contract called [name] that says what each output is.
   const LeanContract(this.name,
       {required this.appliesTo,
-      required this.outputs,
+      required Map<String, String> Function(Module module) this.outputs,
       this.imports = const [],
       this.opens = const [],
-      this.specifications = const []});
+      this.specifications = const []})
+      : reference = null,
+        stateMap = null;
+
+  /// A contract called [name] that gives a module to behave as.
+  const LeanContract.reference(this.name,
+      {required this.appliesTo,
+      required Module Function(Module module) this.reference,
+      this.stateMap})
+      : outputs = null,
+        imports = const [],
+        opens = const [],
+        specifications = const [];
 }
 
-/// A submodule that a model replaces by what its contract says of it.
-///
-/// It gives the submodule, its contract, the name of each of its inputs in
-/// the terms of the contract with the type of each, in the order of its
-/// ports, and what the contract says each output is, by the name of its
-/// field.
-typedef LeanOpening = ({
-  Module module,
-  LeanContract contract,
-  List<({String name, String type})> inputs,
-  Map<String, String> outputs,
-});
+/// What a model puts in place of a submodule: the definition called
+/// `name`, which is the model of `reference` if that is given and
+/// otherwise takes the inputs of the submodule in their order.
+typedef LeanStandIn = ({String name, Module? reference});
 
 /// A [Synthesizer] that produces an executable Lean 4 model for each
 /// hierarchical [Module] definition.
@@ -204,6 +224,33 @@ class LeanSynthesizer extends Synthesizer {
   Map<String, Object> stateElements(Module module) =>
       Map.unmodifiable(_stateElements[module] ?? const {});
 
+  void _ensureModeled(Module module) {
+    if (_mooreOutputs[module] == null) {
+      _LeanModuleBuilder.analyze(module, (_) => 'Probe', 'Probe', this);
+    }
+  }
+
+  /// The names of the outputs of [module] that depend only on its state.
+  Set<String> mooreOutputs(Module module) {
+    _ensureModeled(module);
+    return Set.unmodifiable(_mooreOutputs[module]!);
+  }
+
+  /// For each output of [module], by name, the names of the inputs that
+  /// its value in a cycle depends on.
+  Map<String, Set<String>> outputSupport(Module module) {
+    _ensureModeled(module);
+    return Map.unmodifiable(_outputSupport[module]!);
+  }
+
+  /// A synthesizer with the options of this one, which has modeled
+  /// nothing.
+  LeanSynthesizer copy() => LeanSynthesizer(
+      library: library,
+      invalidConstantsAsZero: invalidConstantsAsZero,
+      genericWidths: genericWidths,
+      fourState: fourState);
+
   /// Whether [module] is modeled inline inside its parent rather than as a
   /// separate Lean definition.
   static bool isInlinedPrimitive(Module module) =>
@@ -305,34 +352,33 @@ class LeanSynthesisResult extends SynthesisResult {
   /// The synthesizer (and its options) that produced this result.
   final LeanSynthesizer synthesizer;
 
-  /// The contracts by which submodules are replaced.
-  final List<LeanContract> contracts;
+  /// What is put in place of each submodule that is replaced.
+  final Map<Module, LeanStandIn> standIns;
 
   late final _LeanModuleBuilder _builder = _LeanModuleBuilder.analyze(module,
       (m) => childToken(getInstanceTypeOfModule(m)), selfToken, synthesizer,
-      contracts: contracts);
+      standIns: standIns);
 
   String get _template => _builder.source;
 
   /// Builds the Lean model of [module].
   ///
-  /// With [contracts], each submodule that one of them applies to is
-  /// replaced by what the contract says of it: the model is of [module]
-  /// whatever is put there that meets the contract. The definition is then
-  /// in two parts, `open`, which takes each such submodule as a function,
-  /// and the definition itself, which gives `open` the contracts.
+  /// With [standIns], each submodule there is replaced by the definition
+  /// given for it, and named for its place and not for what it is, so that
+  /// the model is the same whatever module is there.
   LeanSynthesisResult(
       super.module, super.getInstanceTypeOfModule, this.synthesizer,
-      {this.contracts = const []});
+      {this.standIns = const {}});
 
-  /// This model with each submodule that one of [contracts] applies to
-  /// replaced by what the contract says of it.
-  LeanSynthesisResult abstracted(List<LeanContract> contracts) =>
+  /// This model with each submodule in [standIns] replaced by what is
+  /// given for it.
+  LeanSynthesisResult abstracted(Map<Module, LeanStandIn> standIns) =>
       LeanSynthesisResult(module, getInstanceTypeOfModule, synthesizer,
-          contracts: contracts);
+          standIns: standIns);
 
-  /// The submodules replaced by what their contracts say.
-  List<LeanOpening> get opened => List.unmodifiable(_builder._opened);
+  /// The name in the model of each submodule that has a definition.
+  Map<Module, String> get instanceNames =>
+      Map.unmodifiable(_builder._instanceOf);
 
   /// The synthesis-time type name of the definition of [submodule].
   String synthNameOf(Module submodule) => getInstanceTypeOfModule(submodule);
@@ -536,18 +582,15 @@ class _LeanModuleBuilder {
   final _cycleEmitted = <Module>{};
   final _imports = <String>{};
 
-  /// The contracts by which submodules are replaced.
-  final List<LeanContract> contracts;
+  /// What is put in place of each submodule that is replaced.
+  final Map<Module, LeanStandIn> standIns;
 
-  /// The submodules replaced, in the order they were met.
-  final _opened = <LeanOpening>[];
-
-  /// The parameter that stands for each replaced submodule.
-  final _openParameters = <String>[];
+  /// How many submodules have been replaced.
+  int _replaced = 0;
 
   _LeanModuleBuilder(
       this.module, this.typeOf, this.selfName, this.synth, this.classes,
-      {this.contracts = const []}) {
+      {this.standIns = const {}}) {
     _structureReserved.forEach(_scope.unique);
     _scope.unique('s');
   }
@@ -557,19 +600,19 @@ class _LeanModuleBuilder {
   // ignore: prefer_constructors_over_static_methods
   static _LeanModuleBuilder analyze(Module module,
       String Function(Module) typeOf, String selfName, LeanSynthesizer synth,
-      {List<LeanContract> contracts = const []}) {
+      {Map<Module, LeanStandIn> standIns = const {}}) {
     _WidthClasses? classes;
     if (synth.genericWidths) {
       // A first pass discovers how every signal is used; its output is
       // discarded and the definition is rebuilt with the settled classes.
       classes = _WidthClasses();
       _LeanModuleBuilder(module, typeOf, selfName, synth, classes,
-              contracts: contracts)
+              standIns: standIns)
           ._build();
       classes.freeze(module.inputs.values);
     }
     final builder = _LeanModuleBuilder(module, typeOf, selfName, synth, classes,
-        contracts: contracts);
+        standIns: standIns);
     builder.source = builder._build();
     return builder;
   }
@@ -778,11 +821,7 @@ class _LeanModuleBuilder {
     final buf = StringBuffer()
       ..writeln('-- Generated by the ROHD LeanSynthesizer. Do not edit.')
       ..writeln('import ${_x ? LeanSynthesizer.fourStateModule : core}');
-    for (final imp in {
-      ..._imports,
-      for (final opening in _opened) ...opening.contract.imports
-    }.toList()
-      ..sort()) {
+    for (final imp in _imports.toList()..sort()) {
       buf.writeln('import $imp');
     }
     buf
@@ -806,51 +845,7 @@ class _LeanModuleBuilder {
         module.inputs.values.map((i) => ' ${_inputNames[i]!}').join();
     final outLiteral = _structLiteral(outputExprs);
 
-    if (!_isSequential && _opened.isNotEmpty) {
-      // What each replaced submodule gives, and the definition as a
-      // function of them.
-      final taken = StringBuffer();
-      final given = StringBuffer();
-      // One structure for all that give the same outputs, and nothing
-      // derived for it: it is only taken apart.
-      final structures = <String, String>{};
-      for (final (index, opening) in _opened.indexed) {
-        final fields = [
-          for (final port in opening.module.outputs.entries)
-            '  ${_sanitize(port.key)} : ${_ty(_w(port.value))}\n'
-        ].join();
-        final structure = structures.putIfAbsent(fields, () {
-          final name = '$selfName.Child${structures.length}';
-          buf
-            ..writeln('structure $name where')
-            ..writeln(fields);
-          return name;
-        });
-        final type = [...opening.inputs.map((input) => input.type), structure]
-            .join(' → ');
-        taken.write(' (${_openParameters[index]} : $type)');
-        final says = _structLiteral(opening.outputs);
-        given.write(opening.inputs.isEmpty
-            ? ' $says'
-            : ' (fun ${opening.inputs.map((i) => i.name).join(' ')} => '
-                '$says)');
-      }
-      buf.writeln('def $selfName.open$taken$params : ${_type('Out')} :=');
-      for (final l in _lets) {
-        buf.writeln('  ${l.text}');
-      }
-      buf
-        ..writeln('  $outLiteral')
-        ..writeln();
-      final opens = {for (final opening in _opened) ...opening.contract.opens};
-      if (opens.isNotEmpty) {
-        buf.writeln('open ${opens.join(' ')} in');
-      }
-      buf
-        ..writeln('def $selfName$params : ${_type('Out')} :=')
-        ..writeln('  $selfName.open$given$paramNames')
-        ..writeln();
-    } else if (!_isSequential) {
+    if (!_isSequential) {
       buf.writeln('def $selfName$_defParams$params : ${_type('Out')} :=');
       for (final l in _lets) {
         buf.writeln('  ${l.text}');
@@ -1175,9 +1170,9 @@ class _LeanModuleBuilder {
       final inst = _instantiate(sub);
       final portName = _portName(sub, port);
       final field = _sanitize(portName);
-      if (!LeanSynthesizer.isSequential(sub)) {
+      if (!LeanSynthesizer.isSequential(_of(sub))) {
         result = '$inst.$field';
-      } else if (_mooreOutputsOf(sub).contains(portName)) {
+      } else if (_mooreOutputsOf(_of(sub)).contains(portName)) {
         result = '${inst}_m.$field';
       } else if (!_cycleEmitted.contains(sub) &&
           (_cycleInProgress.contains(sub) || _feedsBack(sub, port))) {
@@ -1236,26 +1231,25 @@ class _LeanModuleBuilder {
     if (existing != null) {
       return existing;
     }
-    for (final contract in contracts) {
-      if (contract.appliesTo(sub)) {
-        return _open(sub, contract);
-      }
-    }
-    final type = typeOf(sub);
+    final type = _typeOf(sub);
     _imports.add('${synth.generatedModulePrefix}.$type');
-    final name = _scope.unique(_sanitize(sub.uniqueInstanceName));
+    // What is replaced is named for its place and not for what it is, so
+    // that the definition is the same whatever module is there.
+    final name = _scope.unique(standIns.containsKey(sub)
+        ? 'opened${_replaced++}'
+        : _sanitize(sub.uniqueInstanceName));
     _instanceOf[sub] = name;
-    final typeArgs = _applySignature(sub);
-    if (LeanSynthesizer.isSequential(sub)) {
+    final typeArgs = standIns.containsKey(sub) ? '' : _applySignature(sub);
+    if (LeanSynthesizer.isSequential(_of(sub))) {
       _scope.unique('${name}_m');
-      _stateElementOf[name] = sub;
+      _stateElementOf[name] = _of(sub);
       _stateFields
           .add(_Field(name, '$type.State$typeArgs', initial: '$type.init'));
       _lets.add(
           _Let('let ${name}_m := $type.moore s.$name', inputDependent: false));
       _nextState[name] = '$name.next';
     } else {
-      final args = sub.inputs.values.map(_arg).map((a) => ' $a').join();
+      final args = _inputsOf(sub).values.map(_arg).map((a) => ' $a').join();
       final dependent = _dependsOnInputs(args);
       _lets.add(_Let('let $name := $type$args', inputDependent: dependent));
       if (dependent) {
@@ -1265,61 +1259,24 @@ class _LeanModuleBuilder {
     return name;
   }
 
-  /// Puts in place of [sub] a function that the definition takes, and
-  /// notes what [contract] says of it.
-  ///
-  /// The names here are of the place and not of [sub], so that the
-  /// definition is the same whichever module is put there.
-  String _open(Module sub, LeanContract contract) {
-    if (_x || classes != null) {
-      throw LeanSynthesisException(
-          'A contract cannot yet stand for a submodule in a four-state '
-          'model or one with symbolic widths (${module.definitionName}).');
-    }
-    if (LeanSynthesizer.isSequential(sub) || _isSequential) {
-      throw LeanSynthesisException(
-          'A contract cannot yet stand for a submodule where there is '
-          'state: ${sub.definitionName} in ${module.definitionName}.');
-    }
-    final inputs = [
-      for (final input in sub.inputs.values)
-        (name: _sanitize(input.name), type: _ty(_w(input)))
-    ];
-    if (inputs.map((input) => input.name).toSet().length != inputs.length) {
-      throw LeanSynthesisException(
-          'Two inputs of ${sub.definitionName} have one name in Lean.');
-    }
-    final terms = contract.outputs(sub);
-    final missing = sub.outputs.keys.where((port) => !terms.containsKey(port));
-    if (missing.isNotEmpty) {
-      throw LeanSynthesisException(
-          'The contract ${contract.name} does not say what '
-          '${missing.join(', ')} of ${sub.definitionName} is.');
-    }
-    final index = _opened.length;
-    final name = _scope.unique('opened$index');
-    _openParameters.add(_scope.unique('child$index'));
-    _opened.add((
-      module: sub,
-      contract: contract,
-      inputs: inputs,
-      outputs: {
-        for (final port in sub.outputs.keys) _sanitize(port): terms[port]!
-      },
-    ));
-    _instanceOf[sub] = name;
-    final args = sub.inputs.values.map(_arg).map((a) => ' $a').join();
-    final dependent = _dependsOnInputs(args);
-    _lets.add(_Let('let $name := ${_openParameters[index]}$args',
-        inputDependent: dependent));
-    if (dependent) {
-      _support[name] = _supportOf(args);
-    }
-    return name;
+  /// The module whose definition is at [sub]: [sub], or what is put in
+  /// its place.
+  Module _of(Module sub) => standIns[sub]?.reference ?? sub;
+
+  /// The name of the definition at [sub].
+  String _typeOf(Module sub) => standIns[sub]?.name ?? typeOf(sub);
+
+  /// The inputs of [sub] in the order that the definition at [sub] takes
+  /// them, by name.
+  Map<String, Logic> _inputsOf(Module sub) {
+    final reference = standIns[sub]?.reference;
+    return reference == null
+        ? sub.inputs
+        : {for (final name in reference.inputs.keys) name: sub.inputs[name]!};
   }
 
   bool _needsCycle(Module sub) =>
-      LeanSynthesizer.isSequential(sub) && !_cycleEmitted.contains(sub);
+      LeanSynthesizer.isSequential(_of(sub)) && !_cycleEmitted.contains(sub);
 
   /// Emits the `cycle` evaluation of sequential child [sub], which requires
   /// its current-cycle inputs; used for Mealy outputs and the next state.
@@ -1328,9 +1285,9 @@ class _LeanModuleBuilder {
       return;
     }
     final name = _instanceOf[sub]!;
-    final type = typeOf(sub);
+    final type = _typeOf(sub);
     final args = {
-      for (final input in sub.inputs.entries) input.key: _arg(input.value)
+      for (final input in _inputsOf(sub).entries) input.key: _arg(input.value)
     };
     _cycleInProgress.remove(sub);
     _cycleEmitted.add(sub);
@@ -1338,7 +1295,7 @@ class _LeanModuleBuilder {
     _lets.add(
         _Let('let $name := $type.cycle s.$name$applied', inputDependent: true));
     _support[name] = _supportOf(args.values.join(' '));
-    _outputSupportOf(sub).forEach((output, inputs) {
+    _outputSupportOf(_of(sub)).forEach((output, inputs) {
       _fieldSupport['$name.out.${_sanitize(output)}'] =
           _supportOf(inputs.map((input) => args[input]!).join(' '));
     });
@@ -1354,9 +1311,9 @@ class _LeanModuleBuilder {
   String _outputFromItsInputs(Module sub, Logic port) {
     final name = _instantiate(sub);
     final portName = _portName(sub, port);
-    final support = _outputSupportOf(sub)[portName]!;
+    final support = _outputSupportOf(_of(sub))[portName]!;
     final args = [
-      for (final input in sub.inputs.entries)
+      for (final input in _inputsOf(sub).entries)
         if (support.contains(input.key))
           _arg(input.value)
         else
@@ -1364,14 +1321,14 @@ class _LeanModuleBuilder {
     ];
     final applied = args.map((a) => ' $a').join();
     return _bind('${name}_$portName',
-        '(${typeOf(sub)}.cycle s.$name$applied).out.${_sanitize(portName)}');
+        '(${_typeOf(sub)}.cycle s.$name$applied).out.${_sanitize(portName)}');
   }
 
   /// Whether an input of [sub] that its output [port] does not depend on is
   /// itself computed from [port], which evaluating the whole `cycle` to
   /// obtain [port] would mistake for a combinational loop.
   bool _feedsBack(Module sub, Logic port) {
-    final support = _outputSupportOf(sub)[_portName(sub, port)]!;
+    final support = _outputSupportOf(_of(sub))[_portName(sub, port)]!;
     final visited = Set<Logic>.identity();
     return sub.inputs.entries.any((input) =>
         !support.contains(input.key) &&
@@ -1410,10 +1367,10 @@ class _LeanModuleBuilder {
         return asynchronous && any(owner.inputs.values);
       }
       if (LeanSynthesizer.isInlinedPrimitive(owner) ||
-          !LeanSynthesizer.isSequential(owner)) {
+          !LeanSynthesizer.isSequential(_of(owner))) {
         return any(owner.inputs.values);
       }
-      final support = _outputSupportOf(owner)[_portName(owner, port)]!;
+      final support = _outputSupportOf(_of(owner))[_portName(owner, port)]!;
       return any([
         for (final input in owner.inputs.entries)
           if (support.contains(input.key)) input.value

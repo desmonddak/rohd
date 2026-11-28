@@ -35,10 +35,25 @@ typedef LeanSection = ({
   List<String> opens
 });
 
+/// A submodule that a model replaces by what its contract says it behaves
+/// as: the submodule, its contract, the name of the definition put in its
+/// place, and the model of the module the contract gives to behave as, if
+/// it gives one.
+typedef LeanOpening = ({
+  Module module,
+  LeanContract contract,
+  String name,
+  LeanModel? reference,
+});
+
 /// One resolved Lean definition belonging to a [LeanModel].
 class LeanDefinition {
-  /// The synthesis result this definition was produced from.
-  final LeanSynthesisResult result;
+  final LeanSynthesisResult? _result;
+
+  /// The synthesis result this definition was produced from. A definition
+  /// written from the terms of a contract has none.
+  LeanSynthesisResult get result =>
+      _result ?? (throw StateError('$name was written from a contract.'));
 
   /// The final Lean name of the definition (e.g. `FullAdder_W1_3f9a2c1d7b04`).
   final String name;
@@ -55,17 +70,31 @@ class LeanDefinition {
   /// so every theorem about one holds of the other.
   final String contentHash;
 
-  LeanDefinition._(
-      this.result, this.name, this.source, this.children, this.contentHash);
+  final String _modulePrefix;
+
+  LeanDefinition._(LeanSynthesisResult result, this.name, this.source,
+      this.children, this.contentHash)
+      : _result = result,
+        isSequential = result.isSequential,
+        widthParameters = result.widthParameters,
+        _modulePrefix = result.synthesizer.generatedModulePrefix;
+
+  /// A definition without state that was written and not synthesized.
+  LeanDefinition._written(
+      this.name, this.source, this.contentHash, this._modulePrefix)
+      : _result = null,
+        children = const [],
+        isSequential = false,
+        widthParameters = const [];
 
   /// Whether this definition is a transition system.
-  bool get isSequential => result.isSequential;
+  final bool isSequential;
 
   /// Names of the implicit symbolic-width parameters of this definition.
-  List<String> get widthParameters => result.widthParameters;
+  final List<String> widthParameters;
 
   /// The Lean module name of the generated file (for `import`).
-  String get moduleName => '${result.synthesizer.generatedModulePrefix}.$name';
+  String get moduleName => '$_modulePrefix.$name';
 
   static const _namespaceLine = '\nnamespace ';
 
@@ -87,8 +116,7 @@ class LeanDefinition {
         for (final line
             in source.substring(0, source.indexOf(_namespaceLine)).split('\n'))
           if (line.startsWith('import ') &&
-              !line.startsWith(
-                  'import ${result.synthesizer.generatedModulePrefix}.'))
+              !line.startsWith('import $_modulePrefix.'))
             line.substring('import '.length)
       ];
 }
@@ -125,12 +153,13 @@ class LeanModel {
 
   int _skippedTransitions = 0;
 
-  /// The contracts by which submodules of [top] are replaced.
-  final List<LeanContract> contracts;
-
   /// The model of the hardware itself that this one abstracts, if this was
   /// made by [abstracted].
   final LeanModel? abstracts;
+
+  /// The submodules of [top] that this model replaces by what their
+  /// contracts say they behave as.
+  final List<LeanOpening> opened;
 
   /// The name given to each definition, by its name at synthesis.
   final Map<String, String> _finalNames = {};
@@ -140,36 +169,41 @@ class LeanModel {
   ///
   /// The top definition is named [name], defaulting to its ROHD definition
   /// name.
-  ///
-  /// With [contracts], each submodule of [top] that one of them applies to
-  /// is replaced by what the contract says of it. What is proved of such a
-  /// model holds of [top] with any submodules there that meet their
-  /// contracts; see [abstracted].
-  LeanModel(this.top,
-      {LeanSynthesizer? synthesizer,
-      String? name,
-      this.contracts = const [],
-      this.abstracts})
-      : synthesizer = synthesizer ?? LeanSynthesizer() {
-    final builder = SynthBuilder(top, this.synthesizer);
+  LeanModel(Module top, {LeanSynthesizer? synthesizer, String? name})
+      : this._(top, synthesizer ?? LeanSynthesizer(), name);
+
+  /// With [opened], each submodule there is replaced by the definition
+  /// named for it, which is among [standing]. With [asChild], the top is
+  /// named by its content as the definitions beneath it are.
+  LeanModel._(this.top, this.synthesizer, String? name,
+      {this.abstracts,
+      List<LeanOpening> opened = const [],
+      List<LeanDefinition> standing = const [],
+      bool asChild = false})
+      : opened = List.unmodifiable(opened) {
+    final standIns = <Module, LeanStandIn>{
+      for (final opening in opened)
+        opening.module: (name: opening.name, reference: opening.reference?.top)
+    };
+    final builder = SynthBuilder(top, synthesizer);
     final finalNames = _finalNames;
-    final defs = <LeanDefinition>[];
+    final defs = <LeanDefinition>[...standing];
     for (final synthesized
         in builder.synthesisResults.cast<LeanSynthesisResult>()) {
       final isTop = identical(synthesized.module, top);
-      final result = isTop && contracts.isNotEmpty
-          ? synthesized.abstracted(contracts)
+      final result = isTop && standIns.isNotEmpty
+          ? synthesized.abstracted(standIns)
           : synthesized;
       final synthName = result.instanceTypeName;
       final hash = _contentHash(
           result.resolve(LeanSynthesisResult.selfToken, finalNames));
-      final suffix = this.synthesizer.definitionSuffix;
+      final suffix = synthesizer.definitionSuffix;
       // By the name the module gives its definition, and not the one it is
       // given beside others of that name in this design, so that a
       // definition is called the same under every top.
       final own =
           LeanSynthesizer.sanitizeIdentifier(result.module.definitionName);
-      final finalName = isTop
+      final finalName = isTop && !asChild
           ? LeanSynthesizer.sanitizeIdentifier('${name ?? synthName}$suffix')
           : '$own${suffix}_$hash';
       finalNames[synthName] = finalName;
@@ -177,7 +211,12 @@ class LeanModel {
         result,
         finalName,
         result.resolve(finalName, finalNames),
-        [for (final c in result.childSynthNames) finalNames[c]!],
+        [
+          for (final c in result.childSynthNames) finalNames[c]!,
+          if (isTop)
+            for (final submodule in result.instanceNames.keys)
+              if (standIns[submodule] case final standIn?) standIn.name,
+        ],
         hash,
       ));
     }
@@ -185,15 +224,17 @@ class LeanModel {
     // parent, so its definition is not imported and cannot be unfolded.
     final byName = {for (final d in defs) d.name: d};
     final reachable = <String>{};
-    final pending = [defs.firstWhere((d) => identical(d.result.module, top))];
+    final pending = [defs.firstWhere((d) => identical(d._result?.module, top))];
     while (pending.isNotEmpty) {
       final definition = pending.removeLast();
       if (reachable.add(definition.name)) {
         pending.addAll(definition.children.map((c) => byName[c]!));
       }
     }
-    definitions =
-        List.unmodifiable(defs.where((d) => reachable.contains(d.name)));
+    // What stands in for a submodule may be the definition of another.
+    final listed = <String>{};
+    definitions = List.unmodifiable(
+        defs.where((d) => reachable.contains(d.name) && listed.add(d.name)));
   }
 
   static int _mul32(int a, int b) =>
@@ -218,66 +259,327 @@ class LeanModel {
   }
 
   /// A model of [top] in which each submodule that one of [contracts]
-  /// applies to is replaced by what the contract says of it, named [name].
+  /// applies to is replaced by what the contract says it behaves as,
+  /// named [name].
   ///
   /// What is proved of it is proved once for every choice of those
   /// submodules. It holds of this model, the hardware itself, given
   /// [linkCheck] and that each submodule here meets its contract, which
   /// [contractObligations] are the checks of.
-  LeanModel abstracted(List<LeanContract> contracts, {String? name}) =>
-      LeanModel(top,
-          synthesizer: synthesizer,
-          name: name ?? '${topName}_FromContracts',
-          contracts: contracts,
-          abstracts: this);
+  ///
+  /// Where there is state, what holds of the hardware is what was proved
+  /// with each state replaced by the one that corresponds to it: the
+  /// outputs in a cycle are the same from corresponding states, and the
+  /// next states correspond.
+  Future<LeanModel> abstracted(List<LeanContract> contracts,
+      {String? name}) async {
+    if (synthesizer.genericWidths || synthesizer.fourState) {
+      throw LeanSynthesisException(
+          'A contract cannot yet stand for a submodule in a four-state '
+          'model or one with symbolic widths (${top.definitionName}).');
+    }
+    // What a synthesizer has learned of a module is of the module as it
+    // was modeled, and this models the top again with other things in it.
+    final own = synthesizer.copy();
+    final opened = <LeanOpening>[];
+    final standing = <String, LeanDefinition>{};
+    for (final submodule in top.subModules) {
+      if (!own.generatesDefinition(submodule)) {
+        continue;
+      }
+      final contract =
+          contracts.where((c) => c.appliesTo(submodule)).firstOrNull;
+      if (contract == null) {
+        continue;
+      }
+      final build = contract.reference;
+      if (build == null) {
+        if (LeanSynthesizer.isSequential(submodule)) {
+          throw LeanSynthesisException(
+              'The contract ${contract.name} says what the outputs of '
+              '${submodule.definitionName} are of its inputs, and it has '
+              'state: give it a module to behave as.');
+        }
+        final written = _written(submodule, contract, own);
+        standing.putIfAbsent(written.name, () => written);
+        opened.add((
+          module: submodule,
+          contract: contract,
+          name: written.name,
+          reference: null
+        ));
+        continue;
+      }
+      final reference = build(submodule);
+      String ports(Map<String, Logic> of) =>
+          (of.entries.map((port) => '${port.key}[${port.value.width}]').toList()
+                ..sort())
+              .join(' ');
+      if (ports(reference.inputs) != ports(submodule.inputs) ||
+          ports(reference.outputs) != ports(submodule.outputs)) {
+        throw LeanSynthesisException('What the contract ${contract.name} gives '
+            '${submodule.definitionName} to behave as has other ports: '
+            '${ports(reference.inputs)} to '
+            '${ports(reference.outputs)}, and not '
+            '${ports(submodule.inputs)} to ${ports(submodule.outputs)}.');
+      }
+      if (!reference.hasBuilt) {
+        await reference.build();
+      }
+      if (LeanSynthesizer.isSequential(reference) !=
+          LeanSynthesizer.isSequential(submodule)) {
+        throw LeanSynthesisException(
+            'Of ${submodule.definitionName} and what the contract '
+            '${contract.name} gives it to behave as, one has state and the '
+            'other has none.');
+      }
+      final model = LeanModel._(reference, own, null, asChild: true);
+      // The parent is written by which outputs depend on which inputs
+      // within a cycle, so a module and what it behaves as must agree.
+      String shape(LeanSynthesizer by, Module of) => [
+            (by.mooreOutputs(of).toList()..sort()).join(' '),
+            for (final output
+                in by.outputSupport(of).entries.toList()
+                  ..sort((a, b) => a.key.compareTo(b.key)))
+              '${output.key} from ${(output.value.toList()..sort()).join(' ')}'
+          ].join('; ');
+      if (LeanSynthesizer.isSequential(reference) &&
+          shape(own, reference) != shape(synthesizer, submodule)) {
+        throw LeanSynthesisException(
+            'The outputs of ${submodule.definitionName} do not depend on '
+            'its inputs within a cycle as those of what the contract '
+            '${contract.name} gives it to behave as do: '
+            '${shape(synthesizer, submodule)}, and not '
+            '${shape(own, reference)}.');
+      }
+      for (final definition in model.definitions) {
+        standing.putIfAbsent(definition.name, () => definition);
+      }
+      opened.add((
+        module: submodule,
+        contract: contract,
+        name: model.topName,
+        reference: model
+      ));
+    }
+    return LeanModel._(top, own, name ?? '${topName}_FromContracts',
+        abstracts: this, opened: opened, standing: standing.values.toList());
+  }
 
-  /// The submodules of [top] that this model replaces by their contracts.
-  List<LeanOpening> get opened => topDefinition.result.opened;
+  /// The definition that is what the terms of [contract] say [submodule]
+  /// is, named by its content.
+  static LeanDefinition _written(
+      Module submodule, LeanContract contract, LeanSynthesizer synthesizer) {
+    final terms = contract.outputs!(submodule);
+    final missing =
+        submodule.outputs.keys.where((port) => !terms.containsKey(port));
+    if (missing.isNotEmpty) {
+      throw LeanSynthesisException(
+          'The contract ${contract.name} does not say what '
+          '${missing.join(', ')} of ${submodule.definitionName} is.');
+    }
+    const self = LeanSynthesisResult.selfToken;
+    final body = StringBuffer()..writeln('structure $self.Out where');
+    for (final output in submodule.outputs.entries) {
+      body.writeln('  ${LeanSynthesizer.sanitizeIdentifier(output.key)} : '
+          'BitVec ${output.value.width}');
+    }
+    body.writeln();
+    if (contract.opens.isNotEmpty) {
+      body.writeln('open ${contract.opens.join(' ')} in');
+    }
+    body
+      ..writeln('def $self${_binders(submodule)} : $self.Out :=')
+      ..writeln('  { ${[
+        for (final port in submodule.outputs.keys)
+          '${LeanSynthesizer.sanitizeIdentifier(port)} := ${terms[port]}'
+      ].join(', ')} }');
+    final hash = _contentHash('$body');
+    final name =
+        '${LeanSynthesizer.sanitizeIdentifier(contract.name)}_Contract_$hash';
+    final namespace = synthesizer.generatedNamespace;
+    return LeanDefinition._written(
+        name,
+        [
+          '-- Written from the contract ${contract.name}. Do not edit.',
+          'import ${LeanSynthesizer.coreModule}',
+          for (final module in contract.imports) 'import $module',
+          '',
+          'namespace $namespace',
+          '',
+          '$body'.replaceAll(self, name),
+          'end $namespace',
+          ''
+        ].join('\n'),
+        hash,
+        synthesizer.generatedModulePrefix);
+  }
+
+  /// What [submodule], which has a definition and is directly in [top],
+  /// is called in the top definition: for one with state, the field of
+  /// the top's `State` that holds its state.
+  String instanceNameOf(Module submodule) =>
+      topDefinition.result.instanceNames[submodule] ??
+      (throw LeanSynthesisException(
+          '${submodule.name} is not used in $topName.'));
 
   /// The name of the definition of [submodule], a module beneath [top].
   String definitionNameOf(Module submodule) =>
       _finalNames[topDefinition.result.synthNameOf(submodule)]!;
 
-  static String _binders(LeanOpening opening) =>
-      opening.inputs.map((input) => ' (${input.name} : ${input.type})').join();
+  /// The inputs of [module] as the binders of a Lean theorem.
+  static String _binders(Module module) => module.inputs.entries.map((input) {
+        final name = LeanSynthesizer.sanitizeIdentifier(input.key);
+        if (name == 's') {
+          throw LeanSynthesisException(
+              'An input of ${module.definitionName} is called s, which is '
+              'what a state is called where contracts are checked.');
+        }
+        return ' ($name : BitVec ${input.value.width})';
+      }).join();
 
-  static String _arguments(LeanOpening opening) =>
-      opening.inputs.map((input) => ' ${input.name}').join();
+  /// The inputs of [module] as the arguments of its definition.
+  static String _arguments(Module module) => module.inputs.keys
+      .map((input) => ' ${LeanSynthesizer.sanitizeIdentifier(input)}')
+      .join();
+
+  /// The state of what [opening] gives its module to behave as that
+  /// corresponds to the state `s` of the module, as a Lean term.
+  String _stateMap(LeanOpening opening) {
+    final given = opening.contract.stateMap;
+    if (given != null) {
+      return given(opening.module);
+    }
+    final reference = opening.reference!;
+    final has = _closed.synthesizer.stateElements(opening.module);
+    final fields = <String>[];
+    for (final field
+        in reference.synthesizer.stateElements(reference.top).entries) {
+      if (field.value is! Logic || has[field.key] is! Logic) {
+        throw LeanSynthesisException(
+            'What the contract ${opening.contract.name} gives '
+            '${opening.module.definitionName} to behave as has a state '
+            '${field.key} that is not a register of the same name there: '
+            'the contract has to say which state corresponds.');
+      }
+      fields.add('${field.key} := s.${field.key}');
+    }
+    return '{ ${fields.join(', ')} }';
+  }
+
+  /// What it is for the definition called [impl] to behave as what
+  /// [opening] puts in the place of its module: the definition of the
+  /// state that corresponds, if there is state, and each thing to be
+  /// shown, by a name for it. The inputs are bound by name.
+  ({String declarations, Map<String, String> claims}) _behavesAs(
+      LeanOpening opening, String impl) {
+    final module = opening.module;
+    final args = _arguments(module);
+    final reference = opening.reference;
+    if (reference == null) {
+      final terms = opening.contract.outputs!(module);
+      return (
+        declarations: '',
+        claims: {
+          for (final port in module.outputs.keys)
+            port: '($impl$args).${LeanSynthesizer.sanitizeIdentifier(port)} = '
+                '${terms[port]}'
+        }
+      );
+    }
+    final as = opening.name;
+    final asArgs = _arguments(reference.top);
+    if (!reference.isSequential) {
+      return (
+        declarations: '',
+        claims: {
+          for (final port
+              in module.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier))
+            port: '($impl$args).$port = ($as$asArgs).$port'
+        }
+      );
+    }
+    final abs = '${impl}_corresponds';
+    return (
+      declarations: '''
+/-- The state of ${reference.top.definitionName} that corresponds to a state
+of ${module.definitionName}. -/
+def $abs (s : $impl.State) : $as.State :=
+  ${_stateMap(opening)}
+''',
+      claims: {
+        for (final port
+            in module.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier))
+          'out_$port': '($impl.cycle s$args).out.$port = '
+              '($as.cycle ($abs s)$asArgs).out.$port',
+        for (final port
+            in (reference.synthesizer.mooreOutputs(reference.top).toList()
+                  ..sort())
+                .map(LeanSynthesizer.sanitizeIdentifier))
+          'moore_$port': '($impl.moore s).$port = ($as.moore ($abs s)).$port',
+        'next': '$abs ($impl.cycle s$args).next = '
+            '($as.cycle ($abs s)$asArgs).next',
+      }
+    );
+  }
 
   /// For a model made by [abstracted]: each distinct submodule that a
   /// contract stands for, as a model of its own with the theorem that it
-  /// meets the contract, to be added to a set of checks.
+  /// meets the contract, to be added to a set of checks with the other
+  /// models given.
   ///
   /// The theorem is about the submodule alone, so it is the same check
   /// under every parent, and is made once.
-  List<({LeanModel model, String body, LeanContract contract})>
-      get contractObligations {
+  List<
+      ({
+        LeanModel model,
+        List<LeanModel> others,
+        String body,
+        LeanContract contract
+      })> get contractObligations {
     final closed = _closed;
     final seen = <String>{};
     return [
       for (final opening in opened)
-        if (seen.add(closed.definitionNameOf(opening.module)))
+        if (!_isItsReference(opening) &&
+            seen.add(closed.definitionNameOf(opening.module)))
           () {
-            final model = LeanModel(opening.module, synthesizer: synthesizer);
-            final call = '(${model.topName}${_arguments(opening)})';
-            final claims = [
-              for (final output in opening.outputs.entries)
-                '$call.${output.key} = ${output.value}'
-            ];
+            final model =
+                LeanModel(opening.module, synthesizer: closed.synthesizer);
+            final reference = opening.reference;
+            final behaves = _behavesAs(opening, model.topName);
             final contract = opening.contract;
+            final state =
+                model.isSequential ? ' (s : ${model.topName}.State)' : '';
+            final unfold = [
+              ...model.unfoldNames,
+              if (reference != null) ...reference.unfoldNames,
+              ...contract.specifications,
+              if (model.isSequential) ...[
+                '${model.topName}_corresponds',
+                '${opening.name}.State.mk.injEq'
+              ],
+            ];
             return (
               model: model,
+              others: [if (reference != null) reference],
               contract: contract,
               body: '''
+${behaves.declarations}
 /-- ${opening.module.definitionName} meets the contract ${contract.name}. -/
-theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.name)}${_binders(opening)} :
-    ${claims.join(' ∧\n    ')} := by
-  ${model.bvDecideTactic(specifications: contract.specifications)}
+theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.name)}$state${_binders(opening.module)} :
+    ${behaves.claims.values.join(' ∧\n    ')} := by
+  (try simp only [${unfold.join(', ')}]) <;> bv_decide
 '''
             );
           }()
     ];
   }
+
+  /// Whether the module of [opening] is the very definition that stands
+  /// in for it, of which there is then nothing to show.
+  bool _isItsReference(LeanOpening opening) =>
+      _closed.definitionNameOf(opening.module) == opening.name;
 
   LeanModel get _closed =>
       abstracts ??
@@ -288,42 +590,101 @@ theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.nam
   /// the hardware is what it is in this model if each submodule that a
   /// contract stands for meets it, to be checked with the model of the
   /// hardware ([abstracts]) as another model of the check.
+  ///
+  /// Where there is state, the theorem is of one cycle from any state of
+  /// the hardware and the state of this model that corresponds: the
+  /// outputs are the same and the next states correspond.
   String get linkCheck {
     final closed = _closed;
+    final declarations = <String, String>{};
     final hypotheses = <String, String>{};
+    final unfold = <String>{};
+    final assumed = <String>{};
     for (final opening in opened) {
       final child = closed.definitionNameOf(opening.module);
-      for (final (index, output) in opening.outputs.entries.indexed) {
-        hypotheses.putIfAbsent(
-            'h_${child}_$index',
-            () => '∀${_binders(opening)}, '
-                '($child${_arguments(opening)}).${output.key} = '
-                '${output.value}');
+      if (_isItsReference(opening) || !assumed.add(child)) {
+        continue;
+      }
+      final behaves = _behavesAs(opening, child);
+      if (behaves.declarations.isNotEmpty) {
+        declarations[child] = behaves.declarations;
+      }
+      if (opening.reference == null) {
+        // What was written from the terms is unfolded to them.
+        unfold.add(opening.name);
+      }
+      final sequential = opening.reference?.isSequential ?? false;
+      for (final claim in behaves.claims.entries) {
+        final over = [
+          if (sequential) ' (s : $child.State)',
+          if (!claim.key.startsWith('moore_')) _binders(opening.module),
+        ].join();
+        hypotheses['h_${child}_${claim.key}'] =
+            over.isEmpty ? claim.value : '∀$over, ${claim.value}';
       }
     }
-    final result = topDefinition.result;
-    final parameters = [
-      for (final input in top.inputs.entries)
-        (
-          name: result.inputIdentifiers[input.key]!,
-          type: 'BitVec ${input.value.width}'
-        )
-    ];
-    final applied = parameters.map((p) => ' ${p.name}').join();
+    final was = closed.topName;
+    final applied = _arguments(top);
+    final outputs =
+        top.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier).toList();
+    final List<String> claims;
+    var state = '';
+    if (!isSequential) {
+      claims = [
+        for (final output in outputs)
+          '($was$applied).$output = ($topName$applied).$output'
+      ];
+      unfold.addAll([was, topName]);
+    } else {
+      // Each state of this model is the state of the hardware that holds
+      // the same register, or the state of the same submodule, or what
+      // corresponds to the state of a submodule that is replaced.
+      final here = topDefinition.result;
+      final there = closed.topDefinition.result;
+      final placed = closed.synthesizer.stateElements(top);
+      final fields = <String>[];
+      for (final field in synthesizer.stateElements(top).entries) {
+        final String from;
+        if (field.value is Logic) {
+          final register = placed.entries
+              .firstWhere((entry) => identical(entry.value, field.value));
+          from = 's.${register.key}';
+        } else {
+          final submodule = here.instanceNames.entries
+              .firstWhere((entry) => entry.value == field.key)
+              .key;
+          final at = 's.${there.instanceNames[submodule]}';
+          from = opened.any((opening) =>
+                  opening.module == submodule && !_isItsReference(opening))
+              ? '${closed.definitionNameOf(submodule)}_corresponds $at'
+              : at;
+        }
+        fields.add('${field.key} := $from');
+      }
+      final abs = '${was}_corresponds';
+      declarations[was] = '''
+/-- The state of $topName that corresponds to a state of $was. -/
+def $abs (s : $was.State) : $topName.State :=
+  { ${fields.join(', ')} }
+''';
+      state = ' (s : $was.State)';
+      final cycle = '($topName.cycle ($abs s)$applied)';
+      claims = [
+        for (final output in outputs)
+          '($was.cycle s$applied).out.$output = $cycle.out.$output',
+        '$abs ($was.cycle s$applied).next = $cycle.next',
+      ];
+      unfold.addAll(['$was.cycle', '$topName.cycle', abs]);
+    }
     return '''
-/-- ${closed.topName} is ${top.definitionName} with each submodule that a
-contract stands for replaced by its contract, if each meets it. -/
-theorem ${closed.topName}_is_$topName
-${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}    ${parameters.map((p) => '(${p.name} : ${p.type})').join(' ')} :
-    ${[
-      for (final output
-          in top.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier))
-        '(${closed.topName}$applied).$output = ($topName$applied).$output'
-    ].join(' ∧\n    ')} := by
-  ${top.outputs.length < 2 ? '' : 'refine ⟨${List.filled(top.outputs.length, '?_').join(', ')}⟩ <;> '}simp only [${[
-      closed.topName,
-      topName,
-      '$topName.open',
+${declarations.values.join('\n')}
+/-- $was is ${top.definitionName} with each submodule that a contract stands
+for replaced by what the contract says it behaves as, if each meets it. -/
+theorem ${was}_is_$topName
+${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}   $state${_binders(top)} :
+    ${claims.join(' ∧\n    ')} := by
+  ${claims.length < 2 ? '' : 'refine ⟨${List.filled(claims.length, '?_').join(', ')}⟩ <;> '}simp only [${[
+      ...unfold,
       ...hypotheses.keys
     ].join(', ')}]
 ''';
@@ -331,7 +692,7 @@ ${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}    ${pa
 
   /// The definition for [top].
   LeanDefinition get topDefinition =>
-      definitions.firstWhere((d) => identical(d.result.module, top));
+      definitions.firstWhere((d) => identical(d._result?.module, top));
 
   /// The Lean name of the top definition, e.g. `RippleCarryAdder_W4`.
   String get topName => topDefinition.name;
@@ -374,10 +735,7 @@ ${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}    ${pa
             '${d.name}.moore',
           ] else
             d.name,
-        if (opened.isNotEmpty) ...[
-          '$topName.open',
-          for (final opening in opened) ...opening.contract.specifications,
-        ],
+        for (final opening in opened) ...opening.contract.specifications,
         if (isFourState) ...fourStateDefinitions,
         ...shiftLemmas,
       ];

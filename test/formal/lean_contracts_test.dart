@@ -56,13 +56,85 @@ class _WrongSum extends _Summer {
   }
 }
 
-class _Registered extends _Summer {
-  _Registered(super.a, super.b, Logic clk)
-      : super(definitionName: 'ContractRegisteredSum') {
+/// Keeps a total of what it is given, by whatever adds.
+class _Total extends Module {
+  _Total(Logic clk, Logic x, _Summer Function(Logic a, Logic b) summer)
+      : super(name: 'total', definitionName: 'ContractTotal') {
     clk = addInput('clk', clk);
-    sum <= flop(clk, a.zeroExtend(a.width + 1) + b.zeroExtend(a.width + 1));
+    x = addInput('x', x, width: x.width);
+    final total = Logic(name: 'total', width: x.width);
+    total <= flop(clk, summer(total, x).sum.getRange(0, x.width));
+    addOutput('total', width: x.width) <= total;
   }
 }
+
+/// Gives what it was given, a cycle later.
+abstract class _Delay extends Module {
+  late final Logic clk;
+  late final Logic d;
+  Logic get q => output('q');
+
+  _Delay(Logic clk, Logic d, {required String definitionName})
+      : super(
+            name: definitionName.toLowerCase(),
+            definitionName: definitionName) {
+    this.clk = addInput('clk', clk);
+    this.d = addInput('d', d, width: d.width);
+    addOutput('q', width: d.width);
+  }
+}
+
+class _PlainDelay extends _Delay {
+  _PlainDelay(super.clk, super.d) : super(definitionName: 'ContractDelay') {
+    q <= flop(clk, d);
+  }
+}
+
+/// Holds the opposite of what it was given.
+class _InvertedDelay extends _Delay {
+  _InvertedDelay(super.clk, super.d)
+      : super(definitionName: 'ContractInvertedDelay') {
+    final held = Logic(name: 'held', width: d.width)..gets(flop(clk, ~d));
+    q <= ~held;
+  }
+}
+
+/// A cycle late.
+class _SlowDelay extends _Delay {
+  _SlowDelay(super.clk, super.d) : super(definitionName: 'ContractSlowDelay') {
+    final first = Logic(name: 'first', width: d.width)..gets(flop(clk, d));
+    q <= flop(clk, first);
+  }
+}
+
+/// Not registered at all.
+class _NoDelay extends _Delay {
+  _NoDelay(super.clk, super.d) : super(definitionName: 'ContractNoDelay') {
+    q <= d;
+  }
+}
+
+/// Two delays one after the other, and a count of the cycles.
+class _Line extends Module {
+  _Line(Logic clk, Logic d, _Delay Function(Logic clk, Logic d) delay)
+      : super(name: 'line', definitionName: 'ContractLine') {
+    clk = addInput('clk', clk);
+    d = addInput('d', d, width: d.width);
+    final count = Logic(name: 'count', width: 2);
+    count <= flop(clk, count + 1);
+    addOutput('q', width: d.width) <= delay(clk, delay(clk, d).q).q;
+    addOutput('count', width: 2) <= count;
+  }
+}
+
+/// A delay behaves as the plain one. The one that holds the opposite has
+/// the plain one's state when what it holds is turned back.
+final _delays = LeanContract.reference('Delays',
+    appliesTo: (module) => module is _Delay,
+    reference: (module) =>
+        _PlainDelay(Logic(), Logic(width: module.outputs['q']!.width)),
+    stateMap: (module) =>
+        module is _InvertedDelay ? '{ q := ~~~s.held }' : '{ q := s.q }');
 
 /// The mean of two numbers and whether they are of different parity, by
 /// whatever adds them.
@@ -93,15 +165,18 @@ Future<({LeanModel hardware, LeanModel fromContracts})> _models(
   final module = _Mean(Logic(width: _width), Logic(width: _width), summer);
   await module.build();
   final hardware = LeanModel(module, name: name);
-  return (hardware: hardware, fromContracts: hardware.abstracted([_adds]));
+  return (
+    hardware: hardware,
+    fromContracts: await hardware.abstracted([_adds])
+  );
 }
 
 /// What the mean is, of the model named [top].
-String _claim(String top) => '''
+String _claim(String top, String tactic) => '''
 theorem ${top}_correct (a b : BitVec $_width) :
     ($top a b).mean = BitVec.extractLsb' 1 $_width (addWide a b) ∧
     ($top a b).odd = BitVec.extractLsb' 0 1 (a ^^^ b) := by
-  (try simp only [$top, $top.open, addWide]) <;> bv_decide
+  $tactic
 ''';
 
 /// The checks that the mean with [summer] is what [_claim] says, proved
@@ -111,7 +186,7 @@ Future<LeanChecks> _checks(
   final models = await _models(summer, name);
   final model = models.fromContracts;
   return LeanChecks()
-    ..add(model, _claim(model.topName),
+    ..add(model, _claim(model.topName, model.bvDecideTactic()),
         suffix: 'Claim',
         imports: const ['Rohd.Spec.Arith'],
         opens: const ['Rohd.Spec'])
@@ -144,16 +219,15 @@ void main() {
 
     final model = native.fromContracts;
     expect(model.opened.single.module, isA<_NativeSum>());
-    // What adds is a function that the definition takes, and no definition
-    // of it is part of the model.
-    expect(model.definitions, hasLength(1));
-    expect(
-        model.topDefinition.inner,
-        contains('def Mean_FromContracts.open '
-            '(child0 : BitVec 4 → BitVec 4 → Mean_FromContracts.Child0)'));
+    // In place of what adds is a definition written from the contract,
+    // and no definition of what adds is part of the model.
+    final written = model.definitions.first;
+    expect(model.definitions, [written, model.topDefinition]);
+    expect(written.name, 'Adds_Contract_${written.contentHash}');
+    expect(written.inner, contains('{ sum := addWide a b }'));
+    expect(written.libraryImports, contains('Rohd.Spec.Arith'));
     expect(model.topDefinition.inner,
-        contains('(fun a b => { sum := addWide a b })'));
-    expect(model.topDefinition.libraryImports, contains('Rohd.Spec.Arith'));
+        contains('let opened0 := ${written.name} a b'));
   });
 
   test('a definition is named alike under every top', () async {
@@ -164,23 +238,60 @@ void main() {
     expect(child.name, 'ContractNativeSum_${child.contentHash}');
   });
 
-  test('what a contract cannot yet stand for is refused', () async {
-    final clk = Logic();
-    final registered = _Mean(Logic(width: _width), Logic(width: _width),
-        (a, b) => _Registered(a, b, clk));
-    await registered.build();
-    expect(() => LeanModel(registered).abstracted([_adds]),
-        throwsA(isA<LeanSynthesisException>()));
+  test('what a contract cannot stand for is refused', () async {
+    Future<LeanModel> mean(_Summer Function(Logic a, Logic b) summer) async {
+      final module = _Mean(Logic(width: _width), Logic(width: _width), summer);
+      await module.build();
+      return LeanModel(module);
+    }
 
-    final module =
-        _Mean(Logic(width: _width), Logic(width: _width), _NativeSum.new);
-    await module.build();
+    Matcher refused(String because) => throwsA(isA<LeanSynthesisException>()
+        .having((e) => e.message, 'message', contains(because)));
+
+    // Terms say what outputs are of inputs, which is not so with state.
+    final plain = _Line(Logic(), Logic(width: _width), _PlainDelay.new);
+    await plain.build();
+    final wire = LeanContract('Wire',
+        appliesTo: (module) => module is _Delay,
+        outputs: (module) => {'q': 'd'});
+    await expectLater(
+        LeanModel(plain).abstracted([wire]), refused('it has state'));
+
     final silent = LeanContract('Silent',
         appliesTo: (module) => module is _Summer, outputs: (module) => {});
+    await expectLater((await mean(_NativeSum.new)).abstracted([silent]),
+        refused('does not say what sum'));
+
+    final narrow = LeanContract.reference('Narrow',
+        appliesTo: (module) => module is _Summer,
+        reference: (module) => _NativeSum(Logic(width: 2), Logic(width: 2)));
+    await expectLater((await mean(_NativeSum.new)).abstracted([narrow]),
+        refused('has other ports'));
+
+    // What a module behaves as has state if it has, and each output
+    // depends within a cycle on the inputs that its own does.
+    final line = _Line(Logic(), Logic(width: _width), _NoDelay.new);
+    await line.build();
+    await expectLater(LeanModel(line).abstracted([_delays]),
+        refused('one has state and the other has none'));
+  });
+
+  test('a module with state is replaced by what it behaves as', () async {
+    final line = _Line(Logic(), Logic(width: _width), _InvertedDelay.new);
+    await line.build();
+    final hardware = LeanModel(line, name: 'Line');
+    final model = await hardware.abstracted([_delays]);
+    final reference = model.opened.first.reference!;
+    expect(model.opened, hasLength(2));
+    expect(model.definitions, [reference.topDefinition, model.topDefinition]);
+    // Its state is that of what it behaves as, under a name for its place.
+    final first = line.subModules.whereType<_Delay>().first;
+    expect(model.instanceNameOf(first), startsWith('opened'));
     expect(
-        () => LeanModel(module).abstracted([silent]),
-        throwsA(isA<LeanSynthesisException>().having(
-            (e) => e.message, 'message', contains('does not say what sum'))));
+        model.topDefinition.inner,
+        contains('  ${model.instanceNameOf(first)} : '
+            '${reference.topName}.State'));
+    expect(hardware.instanceNameOf(first), 'contractinverteddelay');
   });
 
   group('with Lean', () {
@@ -233,6 +344,106 @@ void main() {
         'Mean_FromContracts_Claim': true,
         'Mean_Link': true,
         'ContractWrongSum_Meets_Adds': false,
+      });
+    });
+
+    /// The checks that the total with [summer] grows by what it is given.
+    Future<LeanChecks> totalChecks(
+        _Summer Function(Logic a, Logic b) summer) async {
+      final module = _Total(Logic(), Logic(width: _width), summer);
+      await module.build();
+      final model = await LeanModel(module, name: 'Total').abstracted([_adds]);
+      final t = model.topName;
+      return LeanChecks()
+        ..add(
+            model,
+            '''
+theorem ${t}_grows (s : $t.State) (clk : BitVec 1) (x : BitVec $_width) :
+    ($t.step s clk x).total = s.total + x := by
+  ${model.bvDecideTactic()}
+''',
+            suffix: 'Claim')
+        ..addContractChecks(model);
+    }
+
+    test('a module with state is proved from the contract of what adds',
+        () async {
+      if (findLake() == null) {
+        return;
+      }
+      final first = await (await totalChecks(_NativeSum.new)).each();
+      expect(first.map((outcome) => outcome.passed), everyElement(isTrue),
+          reason: first.map((outcome) => outcome.output).join());
+      final second = await (await totalChecks(_CarrySaveSum.new)).each();
+      expect({
+        for (final outcome in second) outcome.name: outcome.reused
+      }, {
+        'Total_FromContracts_Claim': true,
+        'Total_Link': false,
+        'ContractCarrySaveSum_Meets_Adds': false,
+      });
+      expect(second.map((outcome) => outcome.passed), everyElement(isTrue));
+    });
+
+    /// The checks that what goes into the line with [delay] comes out two
+    /// cycles later.
+    Future<LeanChecks> lineChecks(
+        _Delay Function(Logic clk, Logic d) delay) async {
+      final module = _Line(Logic(), Logic(width: _width), delay);
+      await module.build();
+      final model = await LeanModel(module, name: 'Line').abstracted([_delays]);
+      final t = model.topName;
+      return LeanChecks()
+        ..add(
+            model,
+            '''
+theorem ${t}_latency (s : $t.State) (c0 c1 c2 : BitVec 1)
+    (d0 d1 d2 : BitVec $_width) :
+    ($t.out ($t.step ($t.step s c0 d0) c1 d1) c2 d2).q = d0 := by
+  ${model.bvDecideTactic()}
+''',
+            suffix: 'Claim')
+        ..addContractChecks(model);
+    }
+
+    test('modules with state are replaced by what they behave as', () async {
+      if (findLake() == null) {
+        return;
+      }
+      // The plain delay is what a delay behaves as, so there is nothing
+      // to show of it.
+      final plain = await (await lineChecks(_PlainDelay.new)).each();
+      expect({
+        for (final outcome in plain) outcome.name: outcome.passed
+      }, {
+        'Line_FromContracts_Claim': true,
+        'Line_Link': true,
+      });
+
+      // One that holds its state otherwise behaves as it, from the states
+      // that correspond.
+      final inverted = await (await lineChecks(_InvertedDelay.new)).each();
+      expect({
+        for (final outcome in inverted) outcome.name: outcome.reused
+      }, {
+        'Line_FromContracts_Claim': true,
+        'Line_Link': false,
+        'ContractInvertedDelay_Meets_Delays': false,
+      });
+      expect(inverted.map((outcome) => outcome.passed), everyElement(isTrue));
+    });
+
+    test('a module that is a cycle late does not meet its contract', () async {
+      if (findLake() == null) {
+        return;
+      }
+      final outcomes = await (await lineChecks(_SlowDelay.new)).each();
+      expect({
+        for (final outcome in outcomes) outcome.name: outcome.passed
+      }, {
+        'Line_FromContracts_Claim': true,
+        'Line_Link': true,
+        'ContractSlowDelay_Meets_Delays': false,
       });
     });
   });

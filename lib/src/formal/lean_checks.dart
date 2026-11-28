@@ -212,18 +212,26 @@ class LeanChecks {
   /// of its own with `Rohd` and [opens] opened and [imports] imported.
   /// [suffix] names this set of checks in what is reported. List in
   /// [others] any further models that [body] relates [model] to.
+  ///
+  /// What the contracts of a model made by [LeanModel.abstracted] import
+  /// and open is imported and opened too, since the model is unfolded to
+  /// their terms.
   void add(LeanModel model, String body,
       {String suffix = 'Checks',
       List<LeanModel> others = const [],
       List<String> imports = const [],
       List<String> opens = const []}) {
+    final contracts = [
+      for (final each in [model, ...others])
+        for (final opening in each.opened) opening.contract
+    ];
     _sections.add((
       section: (
         model: model,
         others: others,
         body: body,
-        imports: imports,
-        opens: opens
+        imports: {...imports, for (final c in contracts) ...c.imports}.toList(),
+        opens: {...opens, for (final c in contracts) ...c.opens}.toList()
       ),
       name: '${model.topName}_$suffix',
     ));
@@ -238,16 +246,10 @@ class LeanChecks {
   /// search, so of a parent proved from contracts and tried with several
   /// submodules, only what is new is checked.
   void addContractChecks(LeanModel model) {
-    final imports = {
-      for (final opening in model.opened) ...opening.contract.imports
-    }.toList();
-    final opens = {
-      for (final opening in model.opened) ...opening.contract.opens
-    }.toList();
-    add(model.abstracts!, model.linkCheck,
-        suffix: 'Link', others: [model], imports: imports, opens: opens);
+    add(model.abstracts!, model.linkCheck, suffix: 'Link', others: [model]);
     for (final obligation in model.contractObligations) {
       add(obligation.model, obligation.body,
+          others: obligation.others,
           suffix: 'Meets_${obligation.contract.name}',
           imports: obligation.contract.imports,
           opens: obligation.contract.opens);
