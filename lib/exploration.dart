@@ -3,7 +3,7 @@
 //
 // exploration.dart
 // Exploring classes of module with nothing from their authors but the
-// classes. For the Dart VM only: it uses `dart:mirrors` and `dart:io`.
+// classes. For the Dart VM only: it runs tools and keeps records in files.
 //
 // 2026 November 27
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>

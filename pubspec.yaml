@@ -20,6 +20,7 @@ dependencies:
   yaml: ^3.1.1
 
 dev_dependencies:
+  analyzer: ">=8.0.0 <15.0.0"
   benchmark_harness: ^2.2.0
   coverage: ^1.10.0
   crypto: ^3.0.6

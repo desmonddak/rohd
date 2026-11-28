@@ -84,8 +84,7 @@ class Tally extends Module {
   }
 }
 
-/// A module built around an operation that its user supplies, which
-/// cannot be made up.
+/// A module built around an operation on signals that its user supplies.
 class Applied extends Module {
   /// Applies [operation] to [a] and [b].
   Applied(Logic a, Logic b, Logic Function(Logic a, Logic b) operation)
@@ -127,5 +126,60 @@ class Selector extends Module {
       chosen = mux(select.eq(index), alternative, chosen);
     }
     addOutput('y', width: chosen.width) <= chosen;
+  }
+}
+
+/// A module whose output is as wide as a function says, which cannot be
+/// made up.
+class Shaped extends Module {
+  /// Passes [a] on at the width that [widthOf] gives for its own.
+  Shaped(Logic a, int Function(int width) widthOf) : super(name: 'shaped') {
+    a = addInput('a', a, width: a.width);
+    addOutput('y', width: widthOf(a.width)) <= a.zeroExtend(widthOf(a.width));
+  }
+}
+
+/// Something that combines two signals, of which there are several kinds.
+abstract class Combiner extends Module {
+  /// The combination.
+  Logic get y => output('y');
+
+  /// Combines [a] and [b] with [combine].
+  Combiner(Logic a, Logic b, Logic Function(Logic a, Logic b) combine,
+      {super.name = 'combiner'}) {
+    a = addInput('a', a, width: a.width);
+    b = addInput('b', b, width: b.width);
+    addOutput('y', width: a.width) <= combine(a, b);
+  }
+}
+
+/// Combines by AND.
+class AndCombiner extends Combiner {
+  /// The AND of [a] and [b].
+  AndCombiner(Logic a, Logic b) : super(a, b, (a, b) => a & b);
+}
+
+/// Combines by OR.
+class OrCombiner extends Combiner {
+  /// The OR of [a] and [b].
+  OrCombiner(Logic a, Logic b) : super(a, b, (a, b) => a | b);
+}
+
+/// A module that is given how to make the part that does its work, as a
+/// component is that leaves the choice of an implementation to its user.
+class Delegating extends Module {
+  /// Combines [a] and [b] with what [make] builds, [times] times over.
+  Delegating(Logic a, Logic b, Combiner Function(Logic a, Logic b) make,
+      {BigInt? times})
+      : super(name: 'delegating') {
+    a = addInput('a', a, width: a.width);
+    b = addInput('b', b, width: b.width);
+    var value = a;
+    for (var time = BigInt.zero;
+        time < (times ?? BigInt.one);
+        time += BigInt.one) {
+      value = make(value, b).y;
+    }
+    addOutput('y', width: a.width) <= value;
   }
 }

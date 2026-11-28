@@ -7,10 +7,6 @@ analyzer:
     strict-inference: true
     strict-raw-types: true
   exclude:
-    # This one file uses dart:mirrors, which the analyzer does not offer in a
-    # workspace that has Flutter packages in it. The Dart VM compiles it
-    # when a test or tool imports it.
-    - lib/src/exploration/module_signature.dart
     - doc/tutorials/chapter_9/rohd_vf_example
     - packages/rohd_devtools_widgets
     - packages/rohd_hierarchy

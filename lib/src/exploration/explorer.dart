@@ -31,7 +31,8 @@ import 'package:rohd/src/utilities/simcompare.dart';
 /// For each class:
 ///
 /// 1. An instance is built with arguments made up from the signature of its
-///    constructor ([ModuleSignature]). The sizes tried first are small; a
+///    constructor ([ModuleSignature], which `tool/exploration/
+///    generate_builders.dart` writes). The sizes tried first are small; a
 ///    complaint about the width of a named port is taken as said, and if
 ///    nothing else is accepted, values are tried at random.
 /// 2. Each knob of the signature is varied by itself from that
@@ -135,7 +136,12 @@ class Explorer {
     final byName = {
       for (final component in components) component.report.name: component
     };
-    for (final example in examples.entries) {
+    // An example is built to find what it is an example of, so none is
+    // unless some class is without an instance.
+    final wanting = components.any((component) => !component.report.examined);
+    for (final example in wanting
+        ? examples.entries
+        : const <MapEntry<String, Module Function()>>[]) {
       final _Component? component;
       try {
         component = byName[_className(example.value())];
@@ -734,5 +740,5 @@ class _Component {
   Duration spent = Duration.zero;
 
   _Component(this.signature)
-      : report = ComponentReport(signature.name, '${signature.library}');
+      : report = ComponentReport(signature.name, signature.library);
 }

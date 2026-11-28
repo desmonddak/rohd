@@ -20,6 +20,7 @@ import 'package:rohd/rohd.dart';
 import 'package:rohd/src/utilities/result_store.dart';
 import 'package:test/test.dart';
 
+import 'exploration_test_builders.g.dart';
 import 'exploration_test_modules.dart';
 
 void main() {
@@ -37,8 +38,11 @@ void main() {
     await Simulator.reset();
   });
 
-  final signatures =
-      [Chain, Tally, Applied, Selector].map(ModuleSignature.of).toList();
+  // Signatures as generate_builders.dart wrote them, by class.
+  final signatures = [
+    for (final name in const ['Chain', 'Tally', 'Shaped', 'Selector'])
+      testSignatures.firstWhere((signature) => signature.name == name)
+  ];
 
   // Without Lean, so that the test needs only Icarus Verilog.
   // And with time to spare, so that every run tries the same.
@@ -51,7 +55,7 @@ void main() {
   test('each class is built, divided into regions and checked', () async {
     final reports = await explorer().explore(signatures);
     expect(reports.map((report) => report.name),
-        ['Chain', 'Tally', 'Applied', 'Selector']);
+        ['Chain', 'Tally', 'Shaped', 'Selector']);
     final chain = reports[0];
     expect(chain.how, 'from its signature');
     expect(chain.fromSignature, isTrue);
@@ -111,24 +115,23 @@ void main() {
       () async {
     final alone = (await explorer().explore([signatures[2]])).single;
     expect(alone.examined, isFalse);
-    expect(alone.obstacle, 'a function is needed at operation');
+    expect(alone.obstacle, 'a function is needed at widthOf');
     expect(alone.suggestion, startsWith('An example builder'));
 
     final reports = await explorer().explore([
       signatures[1],
       signatures[2]
     ], examples: {
-      'an adder': () =>
-          Applied(Logic(width: 4), Logic(width: 4), (a, b) => a + b),
+      'a doubling': () => Shaped(Logic(width: 4), (width) => 2 * width),
       'never used': () => Tally(Logic(), Logic(), Logic()),
     });
-    final applied = reports[1];
-    expect(applied.how, 'from the example an adder');
-    expect(applied.examined, isTrue);
-    expect(applied.fromSignature, isFalse);
-    expect(applied.obstacle, 'a function is needed at operation');
-    expect(applied.checks.single.outcome, CheckOutcome.agrees);
-    expect(applied.checks.single.stimulus, 'every input, 256 of them');
+    final shaped = reports[1];
+    expect(shaped.how, 'from the example a doubling');
+    expect(shaped.examined, isTrue);
+    expect(shaped.fromSignature, isFalse);
+    expect(shaped.obstacle, 'a function is needed at widthOf');
+    expect(shaped.checks.single.outcome, CheckOutcome.agrees);
+    expect(shaped.checks.single.stimulus, 'every input, 16 of them');
     expect(reports[0].how, 'from its signature');
   });
 

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // module_signature_test.dart
-// Tests of constructing modules from the signatures of their constructors.
+// Tests of constructing modules from the signatures of their constructors,
+// as generate_builders.dart wrote them for the modules of these tests.
 //
 // 2026 November 27
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
@@ -13,11 +14,18 @@ library;
 import 'package:rohd/src/exploration/module_signature.dart';
 import 'package:test/test.dart';
 
+import 'exploration_test_builders.g.dart';
 import 'exploration_test_modules.dart';
+
+/// The signature of the class called [name], as new as if nothing had been
+/// built from it.
+ModuleSignature _signature(String name) =>
+    testSignatures.firstWhere((signature) => signature.name == name);
 
 void main() {
   test('arguments are made up from the types of the parameters', () async {
-    final signature = ModuleSignature.of(Chain);
+    final signature = _signature('Chain');
+    expect(signature.library, 'exploration_test_modules.dart');
     final made = signature.construct(const {}, number: 3, width: 5);
     final module = made.module as Chain;
     await module.build();
@@ -51,7 +59,7 @@ void main() {
   });
 
   test('a point says what each knob is', () async {
-    final signature = ModuleSignature.of(Chain);
+    final signature = _signature('Chain');
     final module = signature.construct(const {
       'a.width': 6,
       'stages': 2,
@@ -66,7 +74,7 @@ void main() {
   });
 
   test('a constructor says what it does not accept by throwing', () {
-    final signature = ModuleSignature.of(Chain);
+    final signature = _signature('Chain');
     expect(() => signature.construct(const {'a.width': 2}),
         throwsA(isA<UnsupportedException>()));
     expect(() => signature.construct(const {'stages': 0}), throwsRangeError);
@@ -74,7 +82,7 @@ void main() {
 
   test('a clock and reset have no knobs, and a default is where one begins',
       () async {
-    final signature = ModuleSignature.of(Tally);
+    final signature = _signature('Tally');
     final made = signature.construct(const {});
     await made.module.build();
     expect(made.point, {'width': 4});
@@ -84,7 +92,7 @@ void main() {
   });
 
   test('lists and other classes are made up in the same way', () async {
-    final signature = ModuleSignature.of(Selector);
+    final signature = _signature('Selector');
     final made = signature.construct(const {}, width: 3, length: 4);
     await made.module.build();
     expect(made.point, {
@@ -104,26 +112,51 @@ void main() {
     expect(wider.inputs.keys, hasLength(3));
   });
 
-  test('what cannot be made up is said, and where', () {
-    expect(
-        () => ModuleSignature.of(Applied).construct(const {}),
-        throwsA(isA<NotSynthesizedException>()
-            .having((e) => e.obstacle, 'obstacle', 'a function is needed')
-            .having((e) => e.path, 'path', 'operation')));
-    expect(() => ModuleSignature.of(String), throwsArgumentError);
+  test('a function is one of those that would do', () async {
+    // An operator, for a function from signals to a signal.
+    final applied = _signature('Applied');
+    final and = applied.construct(const {}, width: 3).module;
+    await and.build();
+    expect(and.dumpSystemVerilog(), contains('&'));
+    expect(applied.knobs['operation']!.kind, KnobKind.choice);
+    expect(applied.knobs['operation']!.choices, ['and', 'or', 'xor']);
+    final xor = applied.construct(const {'operation': 'xor'}).module;
+    await xor.build();
+    expect(xor.dumpSystemVerilog(), contains('^'));
+
+    // A constructor, for a function that makes a module.
+    final delegating = _signature('Delegating');
+    final made = delegating.construct(const {'make': 'OrCombiner'});
+    await made.module.build();
+    expect(made.module.subModules.single, isA<OrCombiner>());
+    expect(delegating.knobs['make']!.choices, ['AndCombiner', 'OrCombiner']);
+    // A number that may be left out is left out unless it is asked for.
+    expect(made.point, containsPair('times?', false));
+    final twice =
+        delegating.construct(const {'times?': true, 'times': 2}).module;
+    await twice.build();
+    expect(twice.subModules, hasLength(2));
+    expect(twice.subModules.first, isA<AndCombiner>());
   });
 
-  test('the classes of a package are found', () {
-    final names = ModuleSignature.inPackage('rohd')
-        .map((signature) => signature.name)
-        .toList();
-    expect(names, containsAll(['And2Gate', 'Add', 'FlipFlop']));
-    // Not one that cannot be instantiated, and none twice.
-    expect(names, isNot(contains('Module')));
-    expect(names.toSet(), hasLength(names.length));
+  test('what cannot be made up is said, and where', () {
     expect(
-        ModuleSignature.inPackage('rohd',
-            include: (library) => library.path.contains('/gates.dart')),
-        isNotEmpty);
+        () => _signature('Shaped').construct(const {}),
+        throwsA(isA<NotSynthesizedException>()
+            .having((e) => e.obstacle, 'obstacle', 'a function is needed')
+            .having((e) => e.path, 'path', 'widthOf')));
+  });
+
+  test('every class that can be instantiated has a signature, once', () {
+    expect(testSignatures.map((signature) => signature.name), [
+      'AndCombiner',
+      'Applied',
+      'Chain',
+      'Delegating',
+      'OrCombiner',
+      'Selector',
+      'Shaped',
+      'Tally'
+    ]);
   });
 }
