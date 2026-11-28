@@ -229,6 +229,31 @@ class LeanChecks {
     ));
   }
 
+  /// Adds what makes anything proved of [model], which was made by
+  /// [LeanModel.abstracted], hold of the hardware it abstracts: that each
+  /// submodule a contract stands for meets its contract, and that the
+  /// hardware is then [model].
+  ///
+  /// The first is a check of the submodule alone and the second needs no
+  /// search, so of a parent proved from contracts and tried with several
+  /// submodules, only what is new is checked.
+  void addContractChecks(LeanModel model) {
+    final imports = {
+      for (final opening in model.opened) ...opening.contract.imports
+    }.toList();
+    final opens = {
+      for (final opening in model.opened) ...opening.contract.opens
+    }.toList();
+    add(model.abstracts!, model.linkCheck,
+        suffix: 'Link', others: [model], imports: imports, opens: opens);
+    for (final obligation in model.contractObligations) {
+      add(obligation.model, obligation.body,
+          suffix: 'Meets_${obligation.contract.name}',
+          imports: obligation.contract.imports,
+          opens: obligation.contract.opens);
+    }
+  }
+
   /// The Lean file that makes the check [section] by itself, which is what
   /// the ledger records.
   String _standalone(LeanSection section) {

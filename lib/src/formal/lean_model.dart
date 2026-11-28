@@ -125,20 +125,42 @@ class LeanModel {
 
   int _skippedTransitions = 0;
 
+  /// The contracts by which submodules of [top] are replaced.
+  final List<LeanContract> contracts;
+
+  /// The model of the hardware itself that this one abstracts, if this was
+  /// made by [abstracted].
+  final LeanModel? abstracts;
+
+  /// The name given to each definition, by its name at synthesis.
+  final Map<String, String> _finalNames = {};
+
   /// Generates the Lean model for [top], which must already be built, using
   /// [synthesizer] (defaulting to a [LeanSynthesizer] with default options).
   ///
   /// The top definition is named [name], defaulting to its ROHD definition
   /// name.
-  LeanModel(this.top, {LeanSynthesizer? synthesizer, String? name})
+  ///
+  /// With [contracts], each submodule of [top] that one of them applies to
+  /// is replaced by what the contract says of it. What is proved of such a
+  /// model holds of [top] with any submodules there that meet their
+  /// contracts; see [abstracted].
+  LeanModel(this.top,
+      {LeanSynthesizer? synthesizer,
+      String? name,
+      this.contracts = const [],
+      this.abstracts})
       : synthesizer = synthesizer ?? LeanSynthesizer() {
     final builder = SynthBuilder(top, this.synthesizer);
-    final results = builder.synthesisResults.cast<LeanSynthesisResult>();
-    final finalNames = <String, String>{};
+    final finalNames = _finalNames;
     final defs = <LeanDefinition>[];
-    for (final result in results) {
+    for (final synthesized
+        in builder.synthesisResults.cast<LeanSynthesisResult>()) {
+      final isTop = identical(synthesized.module, top);
+      final result = isTop && contracts.isNotEmpty
+          ? synthesized.abstracted(contracts)
+          : synthesized;
       final synthName = result.instanceTypeName;
-      final isTop = identical(result.module, top);
       final hash = _contentHash(
           result.resolve(LeanSynthesisResult.selfToken, finalNames));
       final suffix = this.synthesizer.definitionSuffix;
@@ -195,6 +217,118 @@ class LeanModel {
         (h2 & 0xffff).toRadixString(16).padLeft(4, '0');
   }
 
+  /// A model of [top] in which each submodule that one of [contracts]
+  /// applies to is replaced by what the contract says of it, named [name].
+  ///
+  /// What is proved of it is proved once for every choice of those
+  /// submodules. It holds of this model, the hardware itself, given
+  /// [linkCheck] and that each submodule here meets its contract, which
+  /// [contractObligations] are the checks of.
+  LeanModel abstracted(List<LeanContract> contracts, {String? name}) =>
+      LeanModel(top,
+          synthesizer: synthesizer,
+          name: name ?? '${topName}_FromContracts',
+          contracts: contracts,
+          abstracts: this);
+
+  /// The submodules of [top] that this model replaces by their contracts.
+  List<LeanOpening> get opened => topDefinition.result.opened;
+
+  /// The name of the definition of [submodule], a module beneath [top].
+  String definitionNameOf(Module submodule) =>
+      _finalNames[topDefinition.result.synthNameOf(submodule)]!;
+
+  static String _binders(LeanOpening opening) =>
+      opening.inputs.map((input) => ' (${input.name} : ${input.type})').join();
+
+  static String _arguments(LeanOpening opening) =>
+      opening.inputs.map((input) => ' ${input.name}').join();
+
+  /// For a model made by [abstracted]: each distinct submodule that a
+  /// contract stands for, as a model of its own with the theorem that it
+  /// meets the contract, to be added to a set of checks.
+  ///
+  /// The theorem is about the submodule alone, so it is the same check
+  /// under every parent, and is made once.
+  List<({LeanModel model, String body, LeanContract contract})>
+      get contractObligations {
+    final closed = _closed;
+    final seen = <String>{};
+    return [
+      for (final opening in opened)
+        if (seen.add(closed.definitionNameOf(opening.module)))
+          () {
+            final model = LeanModel(opening.module, synthesizer: synthesizer);
+            final call = '(${model.topName}${_arguments(opening)})';
+            final claims = [
+              for (final output in opening.outputs.entries)
+                '$call.${output.key} = ${output.value}'
+            ];
+            final contract = opening.contract;
+            return (
+              model: model,
+              contract: contract,
+              body: '''
+/-- ${opening.module.definitionName} meets the contract ${contract.name}. -/
+theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.name)}${_binders(opening)} :
+    ${claims.join(' ∧\n    ')} := by
+  ${model.bvDecideTactic(specifications: contract.specifications)}
+'''
+            );
+          }()
+    ];
+  }
+
+  LeanModel get _closed =>
+      abstracts ??
+      (throw LeanSynthesisException(
+          '$topName was not made from a model of the hardware.'));
+
+  /// For a model made by [abstracted]: the theorem that every output of
+  /// the hardware is what it is in this model if each submodule that a
+  /// contract stands for meets it, to be checked with the model of the
+  /// hardware ([abstracts]) as another model of the check.
+  String get linkCheck {
+    final closed = _closed;
+    final hypotheses = <String, String>{};
+    for (final opening in opened) {
+      final child = closed.definitionNameOf(opening.module);
+      for (final (index, output) in opening.outputs.entries.indexed) {
+        hypotheses.putIfAbsent(
+            'h_${child}_$index',
+            () => '∀${_binders(opening)}, '
+                '($child${_arguments(opening)}).${output.key} = '
+                '${output.value}');
+      }
+    }
+    final result = topDefinition.result;
+    final parameters = [
+      for (final input in top.inputs.entries)
+        (
+          name: result.inputIdentifiers[input.key]!,
+          type: 'BitVec ${input.value.width}'
+        )
+    ];
+    final applied = parameters.map((p) => ' ${p.name}').join();
+    return '''
+/-- ${closed.topName} is ${top.definitionName} with each submodule that a
+contract stands for replaced by its contract, if each meets it. -/
+theorem ${closed.topName}_is_$topName
+${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}    ${parameters.map((p) => '(${p.name} : ${p.type})').join(' ')} :
+    ${[
+      for (final output
+          in top.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier))
+        '(${closed.topName}$applied).$output = ($topName$applied).$output'
+    ].join(' ∧\n    ')} := by
+  ${top.outputs.length < 2 ? '' : 'refine ⟨${List.filled(top.outputs.length, '?_').join(', ')}⟩ <;> '}simp only [${[
+      closed.topName,
+      topName,
+      '$topName.open',
+      ...hypotheses.keys
+    ].join(', ')}]
+''';
+  }
+
   /// The definition for [top].
   LeanDefinition get topDefinition =>
       definitions.firstWhere((d) => identical(d.result.module, top));
@@ -240,6 +374,10 @@ class LeanModel {
             '${d.name}.moore',
           ] else
             d.name,
+        if (opened.isNotEmpty) ...[
+          '$topName.open',
+          for (final opening in opened) ...opening.contract.specifications,
+        ],
         if (isFourState) ...fourStateDefinitions,
         ...shiftLemmas,
       ];
