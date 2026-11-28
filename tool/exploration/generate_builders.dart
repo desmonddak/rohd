@@ -471,6 +471,9 @@ final List<ModuleSignature> $variable = [
 /// - `--what TEXT`: what they are the classes of, for a comment.
 /// - `--exclude TEXT`: leave out files whose path contains `TEXT`. May be
 ///   given more than once.
+/// - `--no-format`: leave the file as written. Formatting a file for a
+///   large package takes about a minute, and is for a file that is kept
+///   with the sources.
 ///
 /// Reading a package takes some tens of seconds, and compiling this
 /// program as long again, so a caller that runs it often does well to
@@ -486,6 +489,7 @@ Future<void> main(List<String> arguments) async {
   String? out;
   var name = 'signatures';
   var what = 'this package';
+  var format = true;
   final exclude = <String>[];
   final paths = <String>[];
   for (var index = 0; index < arguments.length; index++) {
@@ -498,13 +502,15 @@ Future<void> main(List<String> arguments) async {
         what = arguments[++index];
       case '--exclude':
         exclude.add(arguments[++index]);
+      case '--no-format':
+        format = false;
       default:
         paths.add(arguments[index]);
     }
   }
   if (out == null || paths.isEmpty) {
     stderr.writeln('Usage: generate_builders.dart --out FILE [--name NAME] '
-        '[--what TEXT] [--exclude TEXT] PATH ...');
+        '[--what TEXT] [--exclude TEXT] [--no-format] PATH ...');
     exit(64);
   }
 
@@ -517,10 +523,12 @@ Future<void> main(List<String> arguments) async {
   File(out)
     ..createSync(recursive: true)
     ..writeAsStringSync(generator.write(what: what));
-  final formatted =
-      Process.runSync(Platform.resolvedExecutable, ['format', out]);
-  if (formatted.exitCode != 0) {
-    stderr.writeln('${formatted.stdout}${formatted.stderr}');
-    exit(1);
+  if (format) {
+    final formatted =
+        Process.runSync(Platform.resolvedExecutable, ['format', out]);
+    if (formatted.exitCode != 0) {
+      stderr.writeln('${formatted.stdout}${formatted.stderr}');
+      exit(1);
+    }
   }
 }
