@@ -1,0 +1,198 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// explorer_test.dart
+// Tests of exploring classes of module with nothing but the classes.
+//
+// 2026 November 27
+// Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
+
+@TestOn('vm')
+@Timeout(Duration(minutes: 5))
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:rohd/exploration.dart';
+import 'package:rohd/lean.dart';
+import 'package:rohd/rohd.dart';
+import 'package:rohd/src/utilities/result_store.dart';
+import 'package:test/test.dart';
+
+import 'exploration_test_modules.dart';
+
+void main() {
+  late Directory records;
+
+  setUp(() {
+    // Nothing is known from an earlier run, and nothing is left for one.
+    records = Directory.systemTemp.createTempSync('rohd_explorer_');
+    ResultStore.rootOverride = records;
+  });
+
+  tearDown(() async {
+    ResultStore.rootOverride = null;
+    records.deleteSync(recursive: true);
+    await Simulator.reset();
+  });
+
+  final signatures =
+      [Chain, Tally, Applied, Selector].map(ModuleSignature.of).toList();
+
+  // Without Lean, so that the test needs only Icarus Verilog.
+  // And with time to spare, so that every run tries the same.
+  Explorer explorer({bool lean = false}) => Explorer(
+      lean: lean,
+      maxPoints: 60,
+      elaboration: const Duration(seconds: 30),
+      budget: const Duration(seconds: 60));
+
+  test('each class is built, divided into regions and checked', () async {
+    final reports = await explorer().explore(signatures);
+    expect(reports.map((report) => report.name),
+        ['Chain', 'Tally', 'Applied', 'Selector']);
+    final chain = reports[0];
+    expect(chain.how, 'from its signature');
+    expect(chain.fromSignature, isTrue);
+
+    // Each knob was varied by itself, and the constructor's own refusals
+    // are told from other errors.
+    final width = chain.knobs['a.width']!;
+    expect(width.kind, 'width');
+    expect(width.start, 8);
+    expect(width.accepted, containsAll([3, 8, 9, 17]));
+    expect(width.rejected, [1, 2]);
+    final stages = chain.knobs['stages']!;
+    expect(stages.accepted, containsAll([1, 2, 9, 16]));
+    expect(stages.failed, [0]);
+    expect(chain.failures.keys, ['RangeError']);
+    expect(chain.failures['RangeError']!.at, contains('`stages` 0'));
+    expect(chain.knobs['operation']!.accepted,
+        unorderedEquals(ChainOperation.values));
+    expect(chain.rejected, greaterThanOrEqualTo(2));
+    expect(chain.built, greaterThan(40));
+
+    // One stage has an output of one bit, and the two operations differ:
+    // more than two regions, each examined at its smallest.
+    expect(chain.regions.length, greaterThan(2));
+    // The widths and the stages are numbers that follow laws, found on
+    // more configurations than determine them.
+    expect(
+        chain.regions.any((region) =>
+            region.linear > 0 && region.unexplained == 0 && region.tested > 3),
+        isTrue);
+    expect(
+        chain.checks
+            .where((check) => check.role.endsWith('its smallest'))
+            .length,
+        chain.regions.length);
+    expect(chain.outcomes.keys, [CheckOutcome.agrees]);
+    expect(chain.checks.map((check) => check.what).toSet(),
+        {'SystemVerilog in Icarus Verilog'});
+    expect(chain.checks.every((check) => !check.reused), isTrue);
+    expect(chain.findings, isEmpty);
+    expect(chain.suggestion, contains('reference function'));
+
+    // A module with a clock is run from reset.
+    final tally = reports[1];
+    expect(tally.knobs.keys, ['width']);
+    expect(tally.checks, isNotEmpty);
+    expect(tally.checks.first.stimulus, 'a trace from reset, 48 cycles');
+    expect(tally.outcomes.keys, [CheckOutcome.agrees]);
+
+    final selector = reports[3];
+    expect(selector.fromSignature, isTrue);
+    expect(selector.rejected, greaterThan(0));
+    expect(selector.outcomes.keys, [CheckOutcome.agrees]);
+  });
+
+  test('a class that cannot be made up is examined through an example',
+      () async {
+    final alone = (await explorer().explore([signatures[2]])).single;
+    expect(alone.examined, isFalse);
+    expect(alone.obstacle, 'a function is needed at operation');
+    expect(alone.suggestion, startsWith('An example builder'));
+
+    final reports = await explorer().explore([
+      signatures[1],
+      signatures[2]
+    ], examples: {
+      'an adder': () =>
+          Applied(Logic(width: 4), Logic(width: 4), (a, b) => a + b),
+      'never used': () => Tally(Logic(), Logic(), Logic()),
+    });
+    final applied = reports[1];
+    expect(applied.how, 'from the example an adder');
+    expect(applied.examined, isTrue);
+    expect(applied.fromSignature, isFalse);
+    expect(applied.obstacle, 'a function is needed at operation');
+    expect(applied.checks.single.outcome, CheckOutcome.agrees);
+    expect(applied.checks.single.stimulus, 'every input, 256 of them');
+    expect(reports[0].how, 'from its signature');
+  });
+
+  test('a second run finds its checks known', () async {
+    final first = (await explorer().explore([signatures[1]])).single;
+    final second = (await explorer().explore([signatures[1]])).single;
+    expect(first.checks.any((check) => !check.reused), isTrue);
+    expect(second.checks, hasLength(first.checks.length));
+    final agreed = second.checks
+        .where((check) => check.outcome == CheckOutcome.agrees)
+        .toList();
+    expect(agreed, isNotEmpty);
+    expect(agreed.every((check) => check.reused), isTrue);
+    expect(second.work, lessThan(first.work));
+  });
+
+  test('what there is no time for is pending', () async {
+    final report = (await Explorer(lean: false, budget: Duration.zero)
+            .explore([signatures[0]]))
+        .single;
+    expect(report.outcomes.keys, [CheckOutcome.pending]);
+    expect(report.suggestion, contains('pending'));
+  });
+
+  test('the reports are written, and read again', () async {
+    final reports = await explorer().explore([signatures[1], signatures[2]]);
+    final directory = Directory('${records.path}/reports');
+    final index = ComponentReport.write(reports, directory, title: 'Tried');
+    expect(index.readAsStringSync(), contains('# Tried'));
+    expect(index.readAsStringSync(),
+        contains('| Built from the signature alone | 1 |'));
+    expect(index.readAsStringSync(), contains('| a function is needed | 1 |'));
+    final page = File('${directory.path}/Tally.md').readAsStringSync();
+    expect(page, contains('| `width` | number | 4 |'));
+    expect(page, contains('## Regions'));
+
+    final read = [
+      for (final report in jsonDecode(
+              File('${directory.path}/exploration.json').readAsStringSync())
+          as List)
+        ComponentReport.fromJson(report as Map<String, dynamic>)
+    ];
+    expect(read.map((report) => report.toMarkdown()),
+        reports.map((report) => report.toMarkdown()));
+  });
+
+  test('a Lean model is compared on the same inputs', () async {
+    if (findLake() == null) {
+      markTestSkipped('Lean (lake) executable not found.');
+      return;
+    }
+    final reports =
+        await explorer(lean: true).explore([signatures[1], signatures[3]]);
+    for (final report in reports) {
+      final lean =
+          report.checks.where((check) => check.what == 'Lean model').toList();
+      // A counter of no bits has no model, and says so.
+      expect(lean.map((check) => check.outcome), contains(CheckOutcome.agrees));
+      expect(
+          lean.where((check) =>
+              check.outcome == CheckOutcome.disagrees ||
+              check.outcome == CheckOutcome.notAccepted),
+          isEmpty,
+          reason: lean.map((check) => check.detail).join('\n'));
+    }
+  }, timeout: const Timeout(Duration(minutes: 5)));
+}
