@@ -341,7 +341,7 @@ class Explorer {
     // a parameter, and a build cannot be interrupted, so a value is tried
     // only if the growth seen so far says there is time for it.
     final took = <String, List<({int value, int microseconds})>>{};
-    final limit = elaboration.inMicroseconds ~/ 4;
+    final limit = min(elaboration.inMicroseconds ~/ 4, 500000);
     bool affordable(String axis, int value) {
       final seen = took[axis];
       if (seen == null || seen.isEmpty) {
