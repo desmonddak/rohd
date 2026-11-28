@@ -228,6 +228,10 @@ class LeanSynthesizer extends Synthesizer {
   /// What holds each field of each modeled [Module]'s `State` structure.
   final Expando<Map<String, Object>> _stateElements = Expando('stateElements');
 
+  /// The structures of each modeled [Module], by suffix, whose equality
+  /// cannot be decided.
+  final Expando<Set<String>> _undecided = Expando('undecided');
+
   /// What holds each field of [module]'s `State` structure, keyed by field
   /// name, once [module] has been modeled by this synthesizer.
   ///
@@ -598,6 +602,9 @@ class _LeanModuleBuilder {
   /// What is put in place of each submodule that is replaced.
   final Map<Module, LeanStandIn> standIns;
 
+  /// The types of the structures whose equality cannot be decided.
+  final _undecided = <String>{};
+
   /// How many submodules have been replaced.
   int _replaced = 0;
 
@@ -952,13 +959,21 @@ class _LeanModuleBuilder {
     // that grows faster than the square of the number of fields: seconds
     // for the 64 outputs of a prefix tree, which no proof uses.
     final small = fields.length <= LeanSynthesizer.maxExtensionalFields;
+    // Equality can be decided only if it can be of every field, which it
+    // cannot of a structure too large to have had it derived.
+    final decidable =
+        small && !fields.any((field) => _undecided.contains(field.type));
+    if (!decidable) {
+      _undecided.add(_type(suffix));
+      (synth._undecided[module] ??= {}).add(suffix);
+    }
     buf.writeln('${small ? '@[ext] ' : ''}'
         'structure $selfName.$suffix$_structParams where');
     for (final f in fields) {
       buf.writeln('  ${f.name} : ${f.type}');
     }
     buf
-      ..writeln('  deriving Repr${small ? ', DecidableEq' : ''}')
+      ..writeln('  deriving Repr${decidable ? ', DecidableEq' : ''}')
       ..writeln();
   }
 
@@ -1255,6 +1270,10 @@ class _LeanModuleBuilder {
     final typeArgs = standIns.containsKey(sub) ? '' : _applySignature(sub);
     if (LeanSynthesizer.isSequential(_of(sub))) {
       _scope.unique('${name}_m');
+      _ensureAnalyzed(_of(sub));
+      if (synth._undecided[_of(sub)]?.contains('State') ?? false) {
+        _undecided.add('$type.State$typeArgs');
+      }
       _stateElementOf[name] = _of(sub);
       _stateFields
           .add(_Field(name, '$type.State$typeArgs', initial: '$type.init'));

@@ -149,6 +149,33 @@ class _CrossLoop extends Module {
   }
 }
 
+/// More registers than a structure is given decidable equality for.
+class _ManyRegisters extends Module {
+  _ManyRegisters(Logic clk, Logic d)
+      : super(name: 'many', definitionName: 'LeanTestManyRegisters') {
+    clk = addInput('clk', clk);
+    d = addInput('d', d, width: d.width);
+    var held = d;
+    for (var index = 0;
+        index <= LeanSynthesizer.maxExtensionalFields;
+        index++) {
+      held = Logic(name: 'held_$index', width: d.width)..gets(flop(clk, held));
+    }
+    addOutput('q', width: d.width) <= held;
+  }
+}
+
+/// A module with a large state, inside another.
+class _AroundMany extends Module {
+  _AroundMany(Logic clk, Logic d)
+      : super(name: 'around', definitionName: 'LeanTestAroundMany') {
+    clk = addInput('clk', clk);
+    d = addInput('d', d, width: d.width);
+    addOutput('q', width: d.width) <=
+        flop(clk, _ManyRegisters(clk, d).output('q'));
+  }
+}
+
 Future<LeanModel> _dut(
         String name, Logic clk, Map<String, int> widths, LeanDutBuilder build,
         {LeanSynthesizer? synthesizer}) =>
@@ -491,6 +518,24 @@ theorem ${t}_next (s : $t.State) (clk reset load c1 l1 : BitVec 1)
     ($t.out ($t.step s clk reset load d) c1 0#1 l1 d1).count
       = if reset = 1#1 then 1#2 else if load = 1#1 then d
         else ($t.out s clk 0#1 load d).count + 1#2 := by
+  ${model.bvDecideTactic()}
+''');
+  });
+
+  test('a state too large for decidable equality is modeled', () async {
+    // Nothing that holds such a state can have equality derived either.
+    final module = _AroundMany(Logic(), Logic(width: 2));
+    await module.build();
+    final model = LeanModel(module);
+    final child = model.definitions.first.inner;
+    expect(child,
+        contains('structure ${model.definitions.first.name}.State where'));
+    expect(
+        RegExp(r'\.Cycle where[^@]*?deriving Repr\n').hasMatch(child), isTrue);
+    final t = model.topName;
+    await expectLeanProofs(model, '''
+theorem ${t}_holds (s : $t.State) (clk : BitVec 1) (d : BitVec 2) :
+    ($t.step s clk d).many.held_0 = d := by
   ${model.bvDecideTactic()}
 ''');
   });
