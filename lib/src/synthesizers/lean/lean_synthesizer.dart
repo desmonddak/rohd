@@ -811,21 +811,29 @@ class _LeanModuleBuilder {
       // function of them.
       final taken = StringBuffer();
       final given = StringBuffer();
+      // One structure for all that give the same outputs, and nothing
+      // derived for it: it is only taken apart.
+      final structures = <String, String>{};
       for (final (index, opening) in _opened.indexed) {
-        _writeStructure(buf, 'Child$index', [
+        final fields = [
           for (final port in opening.module.outputs.entries)
-            _Field(_sanitize(port.key), _ty(_w(port.value)))
-        ]);
-        final type = [
-          ...opening.inputs.map((input) => input.type),
-          '$selfName.Child$index'
-        ].join(' → ');
+            '  ${_sanitize(port.key)} : ${_ty(_w(port.value))}\n'
+        ].join();
+        final structure = structures.putIfAbsent(fields, () {
+          final name = '$selfName.Child${structures.length}';
+          buf
+            ..writeln('structure $name where')
+            ..writeln(fields);
+          return name;
+        });
+        final type = [...opening.inputs.map((input) => input.type), structure]
+            .join(' → ');
         taken.write(' (${_openParameters[index]} : $type)');
-        final fields = _structLiteral(opening.outputs);
+        final says = _structLiteral(opening.outputs);
         given.write(opening.inputs.isEmpty
-            ? ' $fields'
+            ? ' $says'
             : ' (fun ${opening.inputs.map((i) => i.name).join(' ')} => '
-                '$fields)');
+                '$says)');
       }
       buf.writeln('def $selfName.open$taken$params : ${_type('Out')} :=');
       for (final l in _lets) {
