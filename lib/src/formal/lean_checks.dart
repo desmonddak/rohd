@@ -190,8 +190,10 @@ class LeanChecks {
 
   /// The Lean file that makes the check [section] by itself, which is what
   /// the ledger records.
-  String _standalone(LeanSection section) => '${_ledger.stamp}\n'
-      '${LeanModel.bundle('Check', [section]).contents}';
+  String _standalone(LeanSection section) {
+    final contents = LeanModel.bundle('Check', [section]).contents;
+    return '${_ledger.stampFor(contents)}\n$contents';
+  }
 
   static final _sorry = RegExp('declaration uses .sorry.');
 

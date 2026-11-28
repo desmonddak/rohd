@@ -15,6 +15,7 @@ import 'dart:typed_data';
 
 import 'package:rohd/src/formal/lean_project.dart';
 import 'package:rohd/src/utilities/result_store.dart';
+import 'package:rohd/src/utilities/sha256.dart';
 
 /// Something Lean reported about text added to a [LeanSession]: the line it
 /// concerns, counted from the start of that text, whether it is an error
@@ -286,57 +287,109 @@ class LeanSession {
 /// alone: every definition it depends on and the check itself. It counts as
 /// passed only if a record holds exactly that text, so nothing is assumed
 /// about a check that differs in any way, and each record can be checked
-/// again by running Lean on it. The text begins with a line naming the
-/// version of Lean and the contents of the hand-written libraries, so that
-/// changing either sets every record aside. The records are a [ResultStore]
-/// of the kind `lean`.
+/// again by running Lean on it. The text begins with a line from
+/// [stampFor], naming the version of Lean and the contents of the
+/// hand-written files that the check imports, so that changing any of
+/// those sets the record aside, and changing a file that the check does not
+/// import leaves it alone. The records are a [ResultStore] of the kind
+/// `lean`.
 class LeanLedger {
   final ResultStore _store;
 
-  /// A line of Lean, beginning every record, that differs whenever the
-  /// version of Lean or a hand-written file of the project differs.
-  final String stamp;
+  final LeanProject _project;
+
+  /// The stamp for each list of imports asked about so far.
+  final Map<String, String> _stamps = {};
 
   /// The record for the Lean [project], kept under [root] or else
   /// [ResultStore.defaultRoot].
   LeanLedger(LeanProject project, {Directory? root})
       : _store = ResultStore('lean', root: root),
-        stamp = _stamp(project.sources);
+        _project = project;
 
   /// Where the records are kept.
   Directory get directory => _store.directory;
 
-  static String _stamp(List<Directory> libraries) {
-    // The hand-written files: not Lake's outputs, and not generated models.
-    final contents = StringBuffer();
-    for (final (index, library) in libraries.indexed) {
-      final sources = <File>[];
-      void collect(Directory directory) {
-        for (final entry in directory.listSync()) {
-          final name = entry.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
-          if (entry is Directory && name != '.lake' && name != 'Gen') {
-            collect(entry);
-          } else if (entry is File &&
-              (name.endsWith('.lean') ||
-                  name.endsWith('.toml') ||
-                  name == 'lean-toolchain' ||
-                  name == 'lake-manifest.json')) {
-            sources.add(entry);
-          }
-        }
-      }
+  /// The directories of hand-written sources, as they are on disk.
+  late final List<Directory> _libraries = [
+    for (final library in _project.sources)
+      Directory(library.resolveSymbolicLinksSync())
+  ];
 
-      final root = Directory(library.resolveSymbolicLinksSync());
-      collect(root);
-      sources.sort((a, b) => a.path.compareTo(b.path));
-      for (final file in sources) {
+  static final _import = RegExp(
+      r'^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(\S+)',
+      multiLine: true);
+
+  /// The modules that the Lean file [text] imports. A line that only looks
+  /// like an import is counted too, which can only set a record aside.
+  static Iterable<String> _imports(String text) =>
+      _import.allMatches(text).map((match) => match.group(1)!);
+
+  /// What decides how Lean is run in [directory], with [label] before the
+  /// name of each file.
+  static void _configuration(
+      Directory directory, String label, StringBuffer contents) {
+    for (final name in const [
+      'lean-toolchain',
+      'lakefile.toml',
+      'lakefile.lean',
+      'lake-manifest.json'
+    ]) {
+      final file = File('${directory.path}/$name');
+      if (file.existsSync()) {
         contents
-          ..writeln('$index${file.path.substring(root.path.length)}')
+          ..writeln('$label/$name')
           ..writeln(file.readAsStringSync());
       }
     }
+  }
+
+  /// A line of Lean to begin the record of the check that is the Lean file
+  /// [text], which differs whenever something the check depends on other
+  /// than its text differs: the version of Lean, how the project is set
+  /// up, or a hand-written file that [text] imports, directly or through
+  /// another.
+  String stampFor(String text) {
+    final imports = _imports(text).toSet().toList()..sort();
+    return _stamps[imports.join(' ')] ??= _stamp(imports);
+  }
+
+  String _stamp(List<String> imports) {
+    // The hand-written files reached, by module name, and the libraries
+    // they are in. A module found in no library is Lean's own or another
+    // package's, which the toolchain and the manifest decide.
+    final files = <String, File>{};
+    final used = <int>{};
+    final pending = [...imports];
+    while (pending.isNotEmpty) {
+      final module = pending.removeLast();
+      if (files.containsKey(module)) {
+        continue;
+      }
+      final path = module.replaceAll(RegExp('[«»]'), '').split('.').join('/');
+      for (final (index, library) in _libraries.indexed) {
+        final file = File('${library.path}/$path.lean');
+        if (file.existsSync()) {
+          files[module] = file;
+          used.add(index);
+          pending.addAll(_imports(file.readAsStringSync()));
+          break;
+        }
+      }
+    }
+
+    final contents = StringBuffer();
+    _configuration(_project.directory, 'project', contents);
+    for (final index in used.toList()..sort()) {
+      _configuration(_libraries[index], 'library $index', contents);
+    }
+    for (final module in files.keys.toList()..sort()) {
+      contents
+        ..writeln('module $module')
+        ..writeln(files[module]!.readAsStringSync());
+    }
     return '-- Checked with libraries and toolchain '
-        '${ResultStore.hash(contents.toString())}.';
+        '${sha256(contents.toString())}.';
   }
 
   /// Whether the check that is the Lean file [text] is recorded: as having
@@ -354,7 +407,7 @@ class LeanLedger {
   /// its text, and whether it is recorded as passed.
   List<({String text, bool passed})> get records => [
         for (final record in _store.records)
-          if (record.text.startsWith(stamp))
+          if (record.text.startsWith('${stampFor(record.text)}\n'))
             (text: record.text, passed: record.result.passed)
       ];
 }
