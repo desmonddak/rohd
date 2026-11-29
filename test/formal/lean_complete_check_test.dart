@@ -83,7 +83,6 @@ void _recordPreparing(String name, int microseconds) => ResultStore('lean-cost')
 void main() {
   late Directory records;
   final lean = findLake() != null;
-  final required = Platform.environment['ROHD_REQUIRE_LEAN'] == '1';
 
   setUpAll(() {
     records = Directory.systemTemp.createTempSync('rohd_complete_check_');
@@ -133,12 +132,10 @@ void main() {
     // Nothing is recorded: 64 cases cost less than an unmeasured proof.
     final fresh = _Fixture('CompleteCheap');
     final first = (await expectCompleteChecks([fresh.obligation()])).single;
-    expect(first.method,
-        required ? ValidationMethod.proof : ValidationMethod.exhaustive);
+    // Requiring Lean does not change that: every case is a proof.
+    expect(first.method, ValidationMethod.exhaustive);
     expect(first.passed, isTrue);
-    if (!required) {
-      expect((await fresh.checks()).recorded, [null]);
-    }
+    expect((await fresh.checks()).recorded, [null]);
 
     // A premise of another proof is proved whatever enumeration costs.
     final premise = _Fixture('CompleteCheap');
@@ -146,7 +143,7 @@ void main() {
             [premise.obligation(requiresTheorem: true)]))
         .single;
     expect(second.method, ValidationMethod.proof);
-    expect(second.reused, required);
+    expect(second.reused, isFalse);
     expect(second.passed, isTrue);
 
     // Once recorded, the proof costs nothing and the cases are not run,
@@ -162,8 +159,8 @@ void main() {
 
   test('what a proof took when last made decides against enumeration',
       () async {
-    if (!lean || required) {
-      markTestSkipped('Needs Lean, and a choice that is not forced.');
+    if (!lean) {
+      markTestSkipped('Lean (lake) executable not found.');
       return;
     }
     final costs = ResultStore('lean-cost');

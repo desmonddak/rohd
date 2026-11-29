@@ -116,11 +116,14 @@ List<BigInt> _sample(BigInt cases, int count, Random random) {
 /// expected to cost no more than preparing it did when last prepared, the
 /// cases are enumerated and the proof is not looked at.
 ///
-/// Three things are not a matter of cost. An obligation that
-/// [CompleteObligation.requiresTheorem] is proved. With `ROHD_REQUIRE_LEAN=1`
-/// every theorem given is proved or reused, and Lean being absent is an
-/// error. A theorem that is looked at and is recorded as rejected is
-/// reported as rejected, whatever enumeration would find.
+/// Two things are not a matter of cost. An obligation that
+/// [CompleteObligation.requiresTheorem] is proved. A theorem that is looked
+/// at and is recorded as rejected is reported as rejected, whatever
+/// enumeration would find.
+///
+/// Enumerating every case is itself a proof, so `ROHD_REQUIRE_LEAN=1` does
+/// not ask for a theorem where enumeration costs less. It makes Lean being
+/// absent an error, so that no obligation is left unchecked for want of it.
 ///
 /// A case that fails throws what its check throws. A theorem that Lean
 /// rejects has `passed` false, and is not then enumerated instead. An
@@ -139,8 +142,7 @@ Future<List<CompleteOutcome>> checkCompletely(
     throw ArgumentError('Expected a sample of at least two cases.');
   }
   final lean = findLake() != null;
-  final required = Platform.environment['ROHD_REQUIRE_LEAN'] == '1';
-  if (!lean && required) {
+  if (!lean && Platform.environment['ROHD_REQUIRE_LEAN'] == '1') {
     throw StateError('Lean (lake) executable not found.');
   }
   final random = Random(923);
@@ -187,8 +189,7 @@ Future<List<CompleteOutcome>> checkCompletely(
     // that took longer to prepare than every case would take to check is
     // not looked at, unless it must be.
     final prepared = _recordedCost(_preparing(obligation.name));
-    final spared = !required &&
-        !obligation.requiresTheorem &&
+    final spared = !obligation.requiresTheorem &&
         estimate != null &&
         prepared != null &&
         estimate <= BigInt.from(prepared);
@@ -213,7 +214,7 @@ Future<List<CompleteOutcome>> checkCompletely(
             : measured == null
                 ? unmeasuredProof
                 : Duration(microseconds: measured);
-    final method = recorded != null && (required || rejected)
+    final method = recorded != null && rejected
         ? ValidationMethod.proof
         : selectValidationMethod(
             budget: budget,
@@ -229,8 +230,6 @@ Future<List<CompleteOutcome>> checkCompletely(
       ValidationMethod.proof when rejected =>
         'Lean rejected this theorem before, which enumeration cannot set '
             'aside.',
-      ValidationMethod.proof when required =>
-        'Lean is required, so the theorem is checked.',
       ValidationMethod.proof when obligation.requiresTheorem =>
         'Only a theorem will do.',
       ValidationMethod.proof when current => 'The proof is recorded.',
