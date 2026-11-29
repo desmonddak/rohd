@@ -73,6 +73,10 @@ typedef CompleteOutcome = ({
   Duration time,
 });
 
+/// If set, whether [checkCompletely] makes every theorem it is given,
+/// whatever `ROHD_PREFER_PROOF` says. For tests of the choice it makes.
+bool? preferProofOverride;
+
 /// The record of how long the theorems of an obligation took to prepare
 /// and to prove. It decides only which complete method is tried.
 ResultStore get _proofCosts => ResultStore('lean-cost');
@@ -80,6 +84,24 @@ ResultStore get _proofCosts => ResultStore('lean-cost');
 /// The microseconds recorded under [key], if any.
 int? _recordedCost(String key) =>
     int.tryParse(_proofCosts.lookup(key)?.output ?? '');
+
+/// What enumerating the [cases] of the obligation [name] is recorded as
+/// taking, in microseconds: what it took if it has been done, and else
+/// what a sample suggested.
+BigInt? _recordedEnumeration(String name, BigInt cases) {
+  final parts =
+      (_proofCosts.lookup('$name (enumerating)')?.output ?? '').split(' ');
+  return parts.length == 2 && parts.first == '$cases'
+      ? BigInt.tryParse(parts.last)
+      : null;
+}
+
+void _recordEnumeration(String name, BigInt cases, BigInt microseconds) =>
+    _proofCosts.record('$name (enumerating)', output: '$cases $microseconds');
+
+/// What names the record that the obligation [name] was enumerated in
+/// place of certain theorems, which holds what identifies them.
+String _enumerated(String name) => '$name (enumerated)';
 
 /// What names the record of preparing the theorems of the obligation
 /// [name], as its name alone does that of proving them.
@@ -105,9 +127,10 @@ List<BigInt> _sample(BigInt cases, int count, Random random) {
 /// Checks each of [obligations] completely by the method expected to cost
 /// less, and gives what became of each, in order.
 ///
-/// Enumeration is costed from the time [sampleCases] of its cases take, or
-/// from one case if that already puts it a thousand times over [budget],
-/// and is available if all of them would take no longer than [budget]. A proof
+/// Enumeration is costed at what it took when last done, or else from the
+/// time [sampleCases] of its cases take, or from one case if that already
+/// puts it a thousand times over [budget]. It is available if all the
+/// cases would take no longer than [budget]. A proof
 /// that is recorded as made costs nothing more. One that is not is costed at
 /// what it took when last made, or at [unmeasuredProof] if it never was,
 /// and is available where Lean is installed. Of two that cost the same,
@@ -115,6 +138,12 @@ List<BigInt> _sample(BigInt cases, int count, Random random) {
 /// is recorded is known only once it is prepared, so where enumeration is
 /// expected to cost no more than preparing it did when last prepared, the
 /// cases are enumerated and the proof is not looked at.
+///
+/// A recorded proof is free on every later run, and enumeration is paid
+/// for each time. So an obligation that was enumerated in place of its
+/// theorems, and comes again with the same theorems, is proved: at most
+/// one enumeration is spent beyond what proving at once would have cost,
+/// and a run with nothing recorded still enumerates.
 ///
 /// Two things are not a matter of cost. An obligation that
 /// [CompleteObligation.requiresTheorem] is proved. A theorem that is looked
@@ -124,6 +153,10 @@ List<BigInt> _sample(BigInt cases, int count, Random random) {
 /// Enumerating every case is itself a proof, so `ROHD_REQUIRE_LEAN=1` does
 /// not ask for a theorem where enumeration costs less. It makes Lean being
 /// absent an error, so that no obligation is left unchecked for want of it.
+///
+/// With `ROHD_PREFER_PROOF=1` every theorem given is made or reused
+/// whatever enumeration costs, for an occasional run that keeps the
+/// theorems of enumerated obligations from going unchecked.
 ///
 /// A case that fails throws what its check throws. A theorem that Lean
 /// rejects has `passed` false, and is not then enumerated instead. An
@@ -145,6 +178,8 @@ Future<List<CompleteOutcome>> checkCompletely(
   if (!lean && Platform.environment['ROHD_REQUIRE_LEAN'] == '1') {
     throw StateError('Lean (lake) executable not found.');
   }
+  final preferProof =
+      preferProofOverride ?? Platform.environment['ROHD_PREFER_PROOF'] == '1';
   final random = Random(923);
   final outcomes = <Future<CompleteOutcome>>[];
   // The proofs to make, which Lean is quickest to make together, and where
@@ -165,6 +200,10 @@ Future<List<CompleteOutcome>> checkCompletely(
           check(index);
         }
         estimate = BigInt.zero;
+      } else if (_recordedEnumeration(obligation.name, cases)
+          case final known?) {
+        // What they took before, with no case run to find out.
+        estimate = known;
       } else {
         // One case is enough to tell a domain far beyond the budget.
         final first = Stopwatch()..start();
@@ -172,15 +211,26 @@ Future<List<CompleteOutcome>> checkCompletely(
         estimate = estimateExhaustiveMicroseconds(
             cases: cases, sampleCases: 1, sampleTime: first.elapsed);
         if (estimate <= BigInt.from(1000 * budget.inMicroseconds)) {
-          // Made twice, since code is slower the first time it runs.
+          // Made again until it is no quicker, since code is slower the
+          // first times it runs, and costed at the quickest.
           final sample = _sample(cases, sampleCases, random)..forEach(check);
-          final timed = Stopwatch()..start();
-          sample.forEach(check);
+          Duration? quickest;
+          for (var pass = 0; pass < 8; pass++) {
+            final timed = Stopwatch()..start();
+            sample.forEach(check);
+            final took = timed.elapsed;
+            final settled = quickest != null && took * 5 >= quickest * 4;
+            if (quickest == null || took < quickest) {
+              quickest = took;
+            }
+            if (settled) {
+              break;
+            }
+          }
           estimate = estimateExhaustiveMicroseconds(
-              cases: cases,
-              sampleCases: sample.length,
-              sampleTime: timed.elapsed);
+              cases: cases, sampleCases: sample.length, sampleTime: quickest!);
         }
+        _recordEnumeration(obligation.name, cases, estimate);
       }
     }
     enumeration.stop();
@@ -189,7 +239,8 @@ Future<List<CompleteOutcome>> checkCompletely(
     // that took longer to prepare than every case would take to check is
     // not looked at, unless it must be.
     final prepared = _recordedCost(_preparing(obligation.name));
-    final spared = !obligation.requiresTheorem &&
+    final spared = !preferProof &&
+        !obligation.requiresTheorem &&
         estimate != null &&
         prepared != null &&
         estimate <= BigInt.from(prepared);
@@ -207,6 +258,15 @@ Future<List<CompleteOutcome>> checkCompletely(
     final rejected = recorded?.contains(false) ?? false;
     final current = recorded?.every((passed) => passed ?? false) ?? false;
     final measured = _recordedCost(obligation.name);
+    // These very theorems were passed over for enumeration before, and are
+    // here again unchanged: made once now, they need not be enumerated
+    // every time.
+    final identity = checks == null
+        ? null
+        : ResultStore.hash(checks.standaloneTexts.join('\n'));
+    final again = identity != null &&
+        !current &&
+        _proofCosts.lookup(_enumerated(obligation.name))?.output == identity;
     final proofEstimate = recorded == null
         ? (spared ? Duration(microseconds: prepared) : null)
         : current
@@ -214,7 +274,7 @@ Future<List<CompleteOutcome>> checkCompletely(
             : measured == null
                 ? unmeasuredProof
                 : Duration(microseconds: measured);
-    final method = recorded != null && rejected
+    final method = recorded != null && (rejected || again)
         ? ValidationMethod.proof
         : selectValidationMethod(
             budget: budget,
@@ -225,13 +285,19 @@ Future<List<CompleteOutcome>> checkCompletely(
                 : proofEstimate! < budget
                     ? proofEstimate
                     : budget,
-            requiresTheorem: obligation.requiresTheorem);
+            requiresTheorem: obligation.requiresTheorem ||
+                (preferProof && recorded != null));
     final reason = switch (method) {
       ValidationMethod.proof when rejected =>
         'Lean rejected this theorem before, which enumeration cannot set '
             'aside.',
       ValidationMethod.proof when obligation.requiresTheorem =>
         'Only a theorem will do.',
+      ValidationMethod.proof when again =>
+        'Enumerated before and unchanged: proved once, it is not '
+            'enumerated again.',
+      ValidationMethod.proof when preferProof =>
+        'Proofs are preferred in this run.',
       ValidationMethod.proof when current => 'The proof is recorded.',
       ValidationMethod.proof
           when estimate == null ||
@@ -281,6 +347,14 @@ Future<List<CompleteOutcome>> checkCompletely(
           index += BigInt.one;
         }
         final finished = index == cases;
+        if (finished && estimate != BigInt.zero) {
+          // What it took, which is a better estimate than any sample.
+          _recordEnumeration(obligation.name, cases,
+              BigInt.from(enumeration.elapsedMicroseconds));
+        }
+        if (finished && identity != null) {
+          _proofCosts.record(_enumerated(obligation.name), output: identity);
+        }
         outcomes.add(Future.value(outcome(
             passed: finished ? true : null,
             time: enumeration.elapsed,

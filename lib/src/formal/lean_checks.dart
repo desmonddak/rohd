@@ -287,6 +287,11 @@ class LeanChecks {
         return '${_ledger.stampFor(contents)}\n$contents';
       });
 
+  /// The exact stamped Lean text used by the ledger for each check, in
+  /// the order the checks were added.
+  List<String> get standaloneTexts =>
+      [for (final entry in _sections) _standalone(entry.section)];
+
   /// The exact stamped Lean text used by the ledger for this single check.
   String get standaloneText => _standalone(_sections.single.section);
 

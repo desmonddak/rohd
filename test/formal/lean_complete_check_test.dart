@@ -87,11 +87,14 @@ void main() {
   setUpAll(() {
     records = Directory.systemTemp.createTempSync('rohd_complete_check_');
     ResultStore.rootOverride = records;
+    // The choices tested here are those made when nothing is preferred.
+    preferProofOverride = false;
   });
 
   tearDownAll(() async {
     await closeLeanSession();
     ResultStore.rootOverride = null;
+    preferProofOverride = null;
     records.deleteSync(recursive: true);
   });
 
@@ -102,9 +105,10 @@ void main() {
         .single;
     expect(outcome.method, ValidationMethod.exhaustive);
     expect(outcome.passed, isTrue);
-    // One case, the sample twice to cost it, and then every case once.
-    expect(sampled.visited, hasLength(1 + 16 + 64));
-    expect(sampled.visited.sublist(17), List.generate(64, (index) => index));
+    // One case and the sample a few times to cost it, then every case once.
+    expect(sampled.visited.length, greaterThan(1 + 16 + 64));
+    expect(sampled.visited.sublist(sampled.visited.length - 64),
+        List.generate(64, (index) => index));
 
     // A sample as large as the domain is the enumeration.
     final whole = _Fixture('CompleteWhole');
@@ -154,7 +158,51 @@ void main() {
     expect(third.method, ValidationMethod.proof);
     expect(third.reused, isTrue);
     expect(third.proofEstimate, Duration.zero);
-    expect(again.visited, hasLength(1 + 2 * 32));
+    expect(again.visited.toSet().length, lessThan(64));
+  });
+
+  test('preferring proofs makes the theorem of an enumerable obligation',
+      () async {
+    if (!lean) {
+      markTestSkipped('Lean (lake) executable not found.');
+      return;
+    }
+    preferProofOverride = true;
+    addTearDown(() => preferProofOverride = false);
+    final fixture = _Fixture('CompletePreferred');
+    final outcome = (await expectCompleteChecks([fixture.obligation()])).single;
+    expect(outcome.method, ValidationMethod.proof);
+    expect(outcome.passed, isTrue);
+    expect((await fixture.checks()).recorded, [true]);
+  });
+
+  test('an obligation enumerated before and unchanged is proved once',
+      () async {
+    if (!lean) {
+      markTestSkipped('Lean (lake) executable not found.');
+      return;
+    }
+    // The theorem is looked at each time, as one is that costs less to
+    // prepare than its cases cost to check.
+    Future<CompleteOutcome> run({String operator = '&&&'}) async {
+      _recordPreparing('CompleteAgain', 0);
+      return (await expectCompleteChecks(
+              [_Fixture('CompleteAgain').obligation(operator: operator)]))
+          .single;
+    }
+
+    // Nothing recorded: enumerated, as the cheaper.
+    expect((await run()).method, ValidationMethod.exhaustive);
+
+    // The same theorem again: proved, and then free.
+    final bought = await run();
+    expect(bought.method, ValidationMethod.proof);
+    expect(bought.reused, isFalse);
+    expect(bought.reason, contains('Enumerated before'));
+    expect((await run()).reused, isTrue);
+
+    // A different theorem under the name is new, and is enumerated.
+    expect((await run(operator: '|||')).method, ValidationMethod.exhaustive);
   });
 
   test('what a proof took when last made decides against enumeration',
@@ -207,7 +255,7 @@ void main() {
     expect(outcome.method, ValidationMethod.proof);
     expect(outcome.passed, isFalse);
     expect(outcome.output, isNotEmpty);
-    expect(wrong.visited, hasLength(1 + 2 * 32));
+    expect(wrong.visited.toSet().length, lessThan(64));
     // A test's rejection is not remembered, so it is asked again.
     expect((await wrong.checks(operator: '|||')).recorded, [null]);
     await expectLater(
@@ -226,6 +274,6 @@ void main() {
     expect(recorded.method, ValidationMethod.proof);
     expect(recorded.passed, isFalse);
     expect(recorded.reused, isTrue);
-    expect(known.visited, hasLength(1 + 2 * 32));
+    expect(known.visited.toSet().length, lessThan(64));
   });
 }
