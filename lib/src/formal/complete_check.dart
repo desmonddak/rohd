@@ -197,7 +197,7 @@ Future<List<CompleteOutcome>> checkCompletely(
     final enumerable = cases != null && check != null;
     // So few that checking them all costs less than finding out more.
     final few = enumerable && cases <= BigInt.from(sampleCases);
-    final known = enumerable && !few
+    final before = enumerable && !few
         ? _recordedEnumeration(obligation.name, cases)
         : null;
 
@@ -208,11 +208,11 @@ Future<List<CompleteOutcome>> checkCompletely(
     final spared = !preferProof &&
         !obligation.requiresTheorem &&
         (few ||
-            (known != null &&
+            (before != null &&
                 prepared != null &&
-                known <= BigInt.from(prepared)));
+                before <= BigInt.from(prepared)));
     LeanChecks? checks;
-    if (lean && !spared && obligation.proof != null) {
+    if (!spared && obligation.proof != null) {
       final preparation = Stopwatch()..start();
       checks = await obligation.proof!();
       final took = preparation.elapsedMicroseconds;
@@ -221,9 +221,12 @@ Future<List<CompleteOutcome>> checkCompletely(
         _proofCosts.record(_preparing(obligation.name), output: '$took');
       }
     }
-    final recorded = checks?.recorded;
-    final rejected = recorded?.contains(false) ?? false;
-    final current = recorded?.every((passed) => passed ?? false) ?? false;
+    final known = checks?.recorded;
+    final rejected = known?.contains(false) ?? false;
+    final current = known?.every((passed) => passed ?? false) ?? false;
+    // What is recorded of the theorems stands without Lean, which is
+    // needed only to make them.
+    final recorded = lean || current || rejected ? known : null;
 
     // What every case is expected to take, in microseconds: null if they
     // cannot be enumerated, or if it does not matter because the theorems
@@ -231,7 +234,7 @@ Future<List<CompleteOutcome>> checkCompletely(
     BigInt? estimate;
     // Whether every case has been checked already.
     var enumerated = false;
-    final decided = checks != null &&
+    final decided = recorded != null &&
         (current || rejected || obligation.requiresTheorem || preferProof);
     enumeration.start();
     if (enumerable && few && spared) {
@@ -243,9 +246,9 @@ Future<List<CompleteOutcome>> checkCompletely(
     } else if (enumerable && !decided) {
       if (few) {
         estimate = BigInt.one;
-      } else if (known != null) {
+      } else if (before != null) {
         // What they took before, with no case run to find out.
-        estimate = known;
+        estimate = before;
       } else {
         // One case is enough to tell a domain far beyond the budget.
         final first = Stopwatch()..start();
@@ -280,7 +283,7 @@ Future<List<CompleteOutcome>> checkCompletely(
     // These very theorems were passed over for enumeration before, and are
     // here again unchanged: made once now, they need not be enumerated
     // every time.
-    final identity = checks == null
+    final identity = checks == null || recorded == null
         ? null
         : ResultStore.hash(checks.standaloneTexts.join('\n'));
     final again = identity != null &&

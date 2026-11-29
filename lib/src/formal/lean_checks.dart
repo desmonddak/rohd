@@ -186,6 +186,23 @@ Future<void> closeLeanSession() async {
   _ledgerInstance = null;
 }
 
+/// Whether [LeanChecks.build] throws [LeanUnavailableException] in place
+/// of skipping the test when a check must be made and Lean is not
+/// installed, for a caller that has another way to check.
+bool leanUnavailableThrows = false;
+
+/// A check had to be made and Lean is not installed.
+class LeanUnavailableException implements Exception {
+  /// What could not be done.
+  final String message;
+
+  /// A check could not be made, as [message] says.
+  LeanUnavailableException(this.message);
+
+  @override
+  String toString() => message;
+}
+
 /// What became of one check made by [LeanChecks.each]: whether Lean passed
 /// it, or null if it was abandoned at the time limit; whether that was known
 /// from the record without asking Lean; what Lean said against it; and how
@@ -318,20 +335,20 @@ class LeanChecks {
       RegExp(r'^Lean had not finished within (\d+) microseconds\.$');
 
   /// Makes every check that is not recorded as made, returning a nonzero
-  /// exit code and what Lean said if any failed, or `null` when Lean is not
-  /// installed.
+  /// exit code and what Lean said if any failed, or `null` when a check
+  /// must be made and Lean is not installed.
   ///
-  /// When Lean is missing the calling test is skipped, or failed if
-  /// `ROHD_REQUIRE_LEAN=1`.
+  /// Lean is not needed for checks that are recorded, as those in the
+  /// package's record of passed checks are in any checkout. When one must
+  /// be made and Lean is missing, the calling test is skipped, or
+  /// [LeanUnavailableException] is thrown while [leanUnavailableThrows] is
+  /// set. With `ROHD_REQUIRE_LEAN=1` missing Lean is a failure whatever is
+  /// recorded.
   Future<({int exitCode, String output})?> build() async {
     final lake = findLake();
-    if (lake == null) {
-      const reason = 'Lean (lake) executable not found.';
-      if (Platform.environment['ROHD_REQUIRE_LEAN'] == '1') {
-        fail(reason);
-      }
-      markTestSkipped(reason);
-      return null;
+    const missing = 'Lean (lake) executable not found.';
+    if (lake == null && Platform.environment['ROHD_REQUIRE_LEAN'] == '1') {
+      fail(missing);
     }
     _rejected.clear();
     final output = StringBuffer();
@@ -358,7 +375,16 @@ class LeanChecks {
         time: Duration.zero
       );
     }
-    if (unmade.isNotEmpty) {
+    if (unmade.isNotEmpty && lake == null) {
+      final reason = '$missing ${unmade.length} of ${_sections.length} '
+          'checks are not recorded as passed.';
+      if (leanUnavailableThrows) {
+        throw LeanUnavailableException(reason);
+      }
+      markTestSkipped(reason);
+      return null;
+    }
+    if (unmade.isNotEmpty && lake != null) {
       String said(LeanDiagnostic diagnostic, String where) =>
           '${diagnostic.isError ? 'error' : 'warning'}: $where: '
           '${diagnostic.message}';
@@ -411,7 +437,8 @@ class LeanChecks {
 
   /// Makes each check by itself and gives what became of it, in the order
   /// the checks were added, for a caller that reports results and is not a
-  /// test of them. Lean must be installed: see [findLake].
+  /// test of them. Lean must be installed, see [findLake], unless every
+  /// check is recorded.
   ///
   /// What became of a check is recorded, and a check is not made again
   /// while its text is the same. With [limit], a check on which Lean spends
@@ -422,9 +449,6 @@ class LeanChecks {
   Future<List<LeanOutcome>> each(
       {Duration? limit, bool recordRejections = true}) {
     final lake = findLake();
-    if (lake == null) {
-      throw StateError('Lean (lake) executable not found.');
-    }
     return Future.wait([
       for (final entry in _sections)
         () async {
@@ -445,6 +469,9 @@ class LeanChecks {
                 time: Duration.zero
               );
             }
+          }
+          if (lake == null) {
+            throw StateError('Lean (lake) executable not found.');
           }
           final worker =
               _workers.reduce((a, b) => b.waiting < a.waiting ? b : a);
