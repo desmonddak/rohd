@@ -10,6 +10,8 @@
 // 2026 November 27
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
 
+export 'src/exploration/cost_selector.dart';
+export 'src/formal/complete_check.dart';
 export 'src/formal/lean_checks.dart';
 export 'src/formal/lean_engine.dart';
 export 'src/formal/lean_project.dart';

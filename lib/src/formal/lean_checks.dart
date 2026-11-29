@@ -208,8 +208,28 @@ typedef LeanOutcome = ({
 class LeanChecks {
   final List<({LeanSection section, String name})> _sections = [];
 
+  /// The text that [_standalone] gave for each section asked about.
+  final Map<LeanSection, String> _standaloneTexts = {};
+
   /// The checks that Lean rejected in [build], with what it said.
   final List<({String text, String output})> _rejected = [];
+
+  /// What became of each check in the last [build], in the order the
+  /// checks were added: empty before one, and where Lean is not installed.
+  ///
+  /// Lean is given the checks of a build together, so the time of one that
+  /// was made is an equal share of how long its process took over all it
+  /// was given.
+  List<LeanOutcome> outcomes = const [];
+
+  /// How many checks have been added.
+  int get length => _sections.length;
+
+  /// Adds every check of [other], after those already added.
+  void addAll(LeanChecks other) {
+    _sections.addAll(other._sections);
+    _standaloneTexts.addAll(other._standaloneTexts);
+  }
 
   /// Adds [model] and the checks in [body], which is placed in a namespace
   /// of its own with `Rohd` and [opens] opened and [imports] imported.
@@ -261,10 +281,11 @@ class LeanChecks {
 
   /// The Lean file that makes the check [section] by itself, which is what
   /// the ledger records.
-  String _standalone(LeanSection section) {
-    final contents = LeanModel.bundle('Check', [section]).contents;
-    return '${_ledger.stampFor(contents)}\n$contents';
-  }
+  String _standalone(LeanSection section) =>
+      _standaloneTexts.putIfAbsent(section, () {
+        final contents = LeanModel.bundle('Check', [section]).contents;
+        return '${_ledger.stampFor(contents)}\n$contents';
+      });
 
   /// The exact stamped Lean text used by the ledger for this single check.
   String get standaloneText => _standalone(_sections.single.section);
@@ -272,6 +293,18 @@ class LeanChecks {
   /// Whether this previously prepared check is still recorded as passed
   /// under the current libraries and toolchain.
   static bool hasCurrentPass(String text) => _ledger.hasCurrentPass(text);
+
+  /// What the record holds of each check, in the order the checks were
+  /// added, without asking Lean: true if it passed, false if Lean rejected
+  /// it, and null if it has not been made or was stopped at a time limit.
+  List<bool?> get recorded => [
+        for (final entry in _sections)
+          switch (_ledger.lookup(_standalone(entry.section))) {
+            null => null,
+            final known =>
+              _abandoned.hasMatch(known.output) ? null : known.passed,
+          }
+      ];
 
   static final _sorry = RegExp('declaration uses .sorry.');
 
@@ -297,16 +330,28 @@ class LeanChecks {
     }
     _rejected.clear();
     final output = StringBuffer();
-    final unmade = <({LeanSection section, String name, String text})>[];
-    for (final entry in _sections) {
+    final unmade =
+        <({LeanSection section, String name, String text, int at})>[];
+    final became = <int, LeanOutcome>{};
+    for (final (at, entry) in _sections.indexed) {
       final text = _standalone(entry.section);
       final known = _ledger.lookup(text);
       // A check that was stopped for want of time has no result.
       if (known == null || _abandoned.hasMatch(known.output)) {
-        unmade.add((section: entry.section, name: entry.name, text: text));
-      } else if (!known.passed) {
+        unmade.add(
+            (section: entry.section, name: entry.name, text: text, at: at));
+        continue;
+      }
+      if (!known.passed) {
         output.writeln(known.output);
       }
+      became[at] = (
+        name: entry.name,
+        passed: known.passed,
+        reused: true,
+        output: known.output,
+        time: Duration.zero
+      );
     }
     if (unmade.isNotEmpty) {
       String said(LeanDiagnostic diagnostic, String where) =>
@@ -329,10 +374,10 @@ class LeanChecks {
       ]);
       for (final (worker, share) in shares.indexed) {
         final result = results[worker];
-        if (result.shared.isNotEmpty) {
-          output.writeln(result.shared
-              .map((d) => said(d, 'shared definitions'))
-              .join('\n'));
+        final shared =
+            result.shared.map((d) => said(d, 'shared definitions')).join('\n');
+        if (shared.isNotEmpty) {
+          output.writeln(shared);
         }
         for (final (index, entry) in share.indexed) {
           final problems = [
@@ -345,9 +390,17 @@ class LeanChecks {
           } else if (result.shared.isEmpty) {
             _ledger.record(entry.text);
           }
+          became[entry.at] = (
+            name: entry.name,
+            passed: problems.isEmpty && shared.isEmpty,
+            reused: false,
+            output: problems.isEmpty ? shared : problems,
+            time: result.time ~/ share.length
+          );
         }
       }
     }
+    outcomes = [for (var at = 0; at < _sections.length; at++) became[at]!];
     return (exitCode: output.isEmpty ? 0 : 1, output: output.toString());
   }
 
@@ -358,8 +411,11 @@ class LeanChecks {
   /// What became of a check is recorded, and a check is not made again
   /// while its text is the same. With [limit], a check on which Lean spends
   /// longer is abandoned, and is tried again only when given at least twice
-  /// as long.
-  Future<List<LeanOutcome>> each({Duration? limit}) {
+  /// as long. Without [recordRejections], a check that Lean rejects is made
+  /// again the next time, as a test's is, so that a search which ran out of
+  /// time on a busy machine is not taken to have failed for good.
+  Future<List<LeanOutcome>> each(
+      {Duration? limit, bool recordRejections = true}) {
     final lake = findLake();
     if (lake == null) {
       throw StateError('Lean (lake) executable not found.');
@@ -404,7 +460,9 @@ class LeanChecks {
             for (final d in [...result.shared, ...result.each.first])
               if (d.isError || _sorry.hasMatch(d.message)) d.message
           ].join('\n');
-          _ledger.record(text, rejection: problems.isEmpty ? null : problems);
+          if (problems.isEmpty || recordRejections) {
+            _ledger.record(text, rejection: problems.isEmpty ? null : problems);
+          }
           return (
             name: entry.name,
             passed: problems.isEmpty,

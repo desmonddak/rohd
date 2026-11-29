@@ -9,6 +9,7 @@
 // Author: Desmond Kirkpatrick <desmond.a.kirkpatrick@intel.com>
 
 export 'src/exploration/component_report.dart';
+export 'src/exploration/cost_selector.dart';
 export 'src/exploration/explorer.dart';
 export 'src/exploration/module_shape.dart';
 export 'src/exploration/module_signature.dart';
