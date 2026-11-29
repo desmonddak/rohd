@@ -229,8 +229,10 @@ void main() {
     expect(enumerated.proofEstimate, const Duration(hours: 1));
     expect(slow.preparations, 1);
 
-    // A proof that takes longer to prepare than the cases take to check
-    // is not prepared, though it is recorded as made.
+    // A proof that takes longer to prepare than the cases are known to
+    // take to check is not prepared, though it is recorded as made.
+    await expectCompleteChecks(
+        [_Fixture('CompleteSpared').obligation(prove: false)]);
     final made = _Fixture('CompleteSpared');
     await expectCompleteChecks([made.obligation(requiresTheorem: true)]);
     _recordPreparing(made.name, const Duration(hours: 1).inMicroseconds);

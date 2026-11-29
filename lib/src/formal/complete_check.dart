@@ -134,10 +134,13 @@ List<BigInt> _sample(BigInt cases, int count, Random random) {
 /// that is recorded as made costs nothing more. One that is not is costed at
 /// what it took when last made, or at [unmeasuredProof] if it never was,
 /// and is available where Lean is installed. Of two that cost the same,
-/// enumeration is chosen, since it does not depend on Lean. Whether a proof
-/// is recorded is known only once it is prepared, so where enumeration is
-/// expected to cost no more than preparing it did when last prepared, the
-/// cases are enumerated and the proof is not looked at.
+/// enumeration is chosen, since it does not depend on Lean.
+///
+/// The theorems are looked at first, and if they are recorded as passed no
+/// case is run. Whether they are recorded is known only once they are
+/// prepared, so where the cases are known to cost no more than preparing
+/// did when last done, or are no more than [sampleCases], they are
+/// enumerated and the theorems are not looked at.
 ///
 /// A recorded proof is free on every later run, and enumeration is paid
 /// for each time. So an obligation that was enumerated in place of its
@@ -190,18 +193,57 @@ Future<List<CompleteOutcome>> checkCompletely(
   for (final obligation in obligations) {
     final cases = obligation.cases;
     final check = obligation.check;
-    final enumeration = Stopwatch()..start();
-    // Null if the cases cannot be enumerated, and zero if the sample was
-    // all of them.
+    final enumeration = Stopwatch();
+    final enumerable = cases != null && check != null;
+    // So few that checking them all costs less than finding out more.
+    final few = enumerable && cases <= BigInt.from(sampleCases);
+    final known = enumerable && !few
+        ? _recordedEnumeration(obligation.name, cases)
+        : null;
+
+    // Whether a proof is recorded is known only from its text, so a proof
+    // that took longer to prepare than every case takes to check is not
+    // looked at, unless it must be.
+    final prepared = _recordedCost(_preparing(obligation.name));
+    final spared = !preferProof &&
+        !obligation.requiresTheorem &&
+        (few ||
+            (known != null &&
+                prepared != null &&
+                known <= BigInt.from(prepared)));
+    LeanChecks? checks;
+    if (lean && !spared && obligation.proof != null) {
+      final preparation = Stopwatch()..start();
+      checks = await obligation.proof!();
+      final took = preparation.elapsedMicroseconds;
+      // Kept as it is while it is right to within a factor of two.
+      if (prepared == null || took > 2 * prepared || 2 * took < prepared) {
+        _proofCosts.record(_preparing(obligation.name), output: '$took');
+      }
+    }
+    final recorded = checks?.recorded;
+    final rejected = recorded?.contains(false) ?? false;
+    final current = recorded?.every((passed) => passed ?? false) ?? false;
+
+    // What every case is expected to take, in microseconds: null if they
+    // cannot be enumerated, or if it does not matter because the theorems
+    // decide by themselves.
     BigInt? estimate;
-    if (cases != null && check != null) {
-      if (cases <= BigInt.from(sampleCases)) {
-        for (var index = BigInt.zero; index < cases; index += BigInt.one) {
-          check(index);
-        }
-        estimate = BigInt.zero;
-      } else if (_recordedEnumeration(obligation.name, cases)
-          case final known?) {
+    // Whether every case has been checked already.
+    var enumerated = false;
+    final decided = checks != null &&
+        (current || rejected || obligation.requiresTheorem || preferProof);
+    enumeration.start();
+    if (enumerable && few && spared) {
+      for (var index = BigInt.zero; index < cases; index += BigInt.one) {
+        check(index);
+      }
+      enumerated = true;
+      estimate = BigInt.zero;
+    } else if (enumerable && !decided) {
+      if (few) {
+        estimate = BigInt.one;
+      } else if (known != null) {
         // What they took before, with no case run to find out.
         estimate = known;
       } else {
@@ -234,29 +276,6 @@ Future<List<CompleteOutcome>> checkCompletely(
       }
     }
     enumeration.stop();
-
-    // Whether a proof is recorded is known only from its text, so a proof
-    // that took longer to prepare than every case would take to check is
-    // not looked at, unless it must be.
-    final prepared = _recordedCost(_preparing(obligation.name));
-    final spared = !preferProof &&
-        !obligation.requiresTheorem &&
-        estimate != null &&
-        prepared != null &&
-        estimate <= BigInt.from(prepared);
-    LeanChecks? checks;
-    if (lean && !spared && obligation.proof != null) {
-      final preparation = Stopwatch()..start();
-      checks = await obligation.proof!();
-      final took = preparation.elapsedMicroseconds;
-      // Kept as it is while it is right to within a factor of two.
-      if (prepared == null || took > 2 * prepared || 2 * took < prepared) {
-        _proofCosts.record(_preparing(obligation.name), output: '$took');
-      }
-    }
-    final recorded = checks?.recorded;
-    final rejected = recorded?.contains(false) ?? false;
-    final current = recorded?.every((passed) => passed ?? false) ?? false;
     final measured = _recordedCost(obligation.name);
     // These very theorems were passed over for enumeration before, and are
     // here again unchanged: made once now, they need not be enumerated
@@ -268,7 +287,7 @@ Future<List<CompleteOutcome>> checkCompletely(
         !current &&
         _proofCosts.lookup(_enumerated(obligation.name))?.output == identity;
     final proofEstimate = recorded == null
-        ? (spared ? Duration(microseconds: prepared) : null)
+        ? (spared && prepared != null ? Duration(microseconds: prepared) : null)
         : current
             ? Duration.zero
             : measured == null
@@ -338,8 +357,8 @@ Future<List<CompleteOutcome>> checkCompletely(
       case null:
         outcomes.add(Future.value(outcome(passed: null, time: Duration.zero)));
       case ValidationMethod.exhaustive:
-        // Nothing is left to do if the sample was every case.
-        var index = estimate == BigInt.zero ? cases! : BigInt.zero;
+        // Nothing is left to do if every case was checked already.
+        var index = enumerated ? cases! : BigInt.zero;
         enumeration.start();
         while (
             index < cases! && (limit == null || enumeration.elapsed <= limit)) {
@@ -347,7 +366,7 @@ Future<List<CompleteOutcome>> checkCompletely(
           index += BigInt.one;
         }
         final finished = index == cases;
-        if (finished && estimate != BigInt.zero) {
+        if (finished && !enumerated) {
           // What it took, which is a better estimate than any sample.
           _recordEnumeration(obligation.name, cases,
               BigInt.from(enumeration.elapsedMicroseconds));
