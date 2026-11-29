@@ -177,11 +177,15 @@ class TestSources {
   };
 
   /// What ROHD's libraries read by convention: the Lean libraries read the
-  /// hand-written Lean sources. The rest run the tools that every key
+  /// hand-written Lean sources and the package's record of the checks that
+  /// have passed. The rest run the tools that every key
   /// names, keep records that change no result, and read and write what
   /// their callers name.
   static const rohdContained = <String, List<String>>{
-    'package:rohd/src/formal/lean_engine.dart': ['lean'],
+    'package:rohd/src/formal/lean_engine.dart': [
+      'lean',
+      'test/formal/lean_proved.txt'
+    ],
     'package:rohd/src/formal/lean_checks.dart': ['lean'],
     'package:rohd/src/formal/lean_project.dart': ['lean'],
   };
@@ -203,6 +207,7 @@ class TestSources {
   /// runs, which code that reads it can find any file from.
   static const _indifferent = {
     'ROHD_CACHE', 'ROHD_IGNORE_CACHE', 'ROHD_LEAN_WORKERS', 'PATH', 'HOME', //
+    'ROHD_RECORD_PROOFS',
     'USERPROFILE', 'XDG_CACHE_HOME', 'PWD', 'OLDPWD', 'INIT_CWD',
   };
 
