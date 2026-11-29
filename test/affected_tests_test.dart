@@ -171,6 +171,77 @@ extension Doubling on int {
     expect(await changed(before), {'test/shifter_test.dart'});
   });
 
+  test('a package at an absolute path is read as source', () async {
+    final other = Directory.systemTemp.createTempSync('rohd_affected_other_');
+    addTearDown(() => other.deleteSync(recursive: true));
+    final library = File('${other.path}/lib/other.dart')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('int more() => 1;\n');
+    write(
+        '.dart_tool/package_config.json',
+        jsonEncode({
+          'configVersion': 2,
+          'packages': [
+            for (final (name, address) in [
+              ('sample', '../'),
+              ('other', other.uri.toString())
+            ])
+              {
+                'name': name,
+                'rootUri': address,
+                'packageUri': 'lib/',
+                'languageVersion': '3.6'
+              }
+          ]
+        }));
+    write('test/adder_test.dart', '''
+import 'package:other/other.dart';
+
+void main() {
+  more();
+}
+''');
+
+    // With nothing to say where it is from, it is what its address says.
+    final fetched = await keys();
+    library.writeAsStringSync('int more() => 2;\n');
+    expect(await changed(fetched), isEmpty);
+
+    // The lock file has it at a path, so it may be edited.
+    write('pubspec.lock', '''
+packages:
+  other:
+    dependency: "direct main"
+    description:
+      path: "${other.path}"
+      relative: false
+    source: path
+    version: "0.0.0"
+  test:
+    dependency: "direct dev"
+    description:
+      name: test
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.25.0"
+sdks:
+  dart: ">=3.6.0 <4.0.0"
+''');
+    final before = await keys();
+    expect(before['test/adder_test.dart'],
+        contains('code package:other/other.dart '));
+    library.writeAsStringSync('int more() => 3;\n');
+    expect(await changed(before), {'test/adder_test.dart'});
+
+    // What it names is not known while its own packages are not resolved.
+    library.writeAsStringSync('''
+import 'package:sample/src/carry.dart';
+
+int more() => carry();
+''');
+    await expectLater(keys(), throwsStateError);
+  });
+
   test('a new name in a library that is only imported changes every key',
       () async {
     final before = await keys();

@@ -76,6 +76,23 @@ class SourceLibrary {
   SourceLibrary._(this.path, this.id);
 }
 
+/// The packages that [lock], the text of a `pubspec.lock`, has at a path
+/// and not fetched: they are source that may be edited, wherever they are.
+Set<String> pathPackages(String lock) {
+  final entry = RegExp(r'^  (\S+):\s*$');
+  final found = <String>{};
+  String? name;
+  for (final line in const LineSplitter().convert(lock)) {
+    final named = entry.firstMatch(line);
+    if (named != null) {
+      name = named.group(1);
+    } else if (name != null && line.trim() == 'source: path') {
+      found.add(name);
+    }
+  }
+  return found;
+}
+
 /// The source that the tests of a package depend on, and from it a key for
 /// each test file that changes whenever what the test does could.
 ///
@@ -202,13 +219,18 @@ class TestSources {
     final configuration =
         jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
     final others = <String>[];
+    final lock = File('${this.root}/pubspec.lock');
+    final atPath = lock.existsSync()
+        ? pathPackages(lock.readAsStringSync())
+        : const <String>{};
     for (final package
         in (configuration['packages'] as List).cast<Map<String, dynamic>>()) {
       final address = package['rootUri'] as String;
       others.add('${package['name']} $address');
-      // A package named by a relative address is beside this one, and may
+      // A package named by a relative address is beside this one, and one
+      // that the lock file has at a path is wherever that is. Either may
       // be edited. Any other is fetched, and is what its version says.
-      if (!address.contains(':')) {
+      if (!address.contains(':') || atPath.contains(package['name'])) {
         _packages[package['name'] as String] = File.fromUri(file.parent.uri
                 .resolve(address.endsWith('/') ? address : '$address/')
                 .resolve(package['packageUri'] as String? ?? ''))
@@ -459,6 +481,21 @@ class TestSources {
       final result = await session.getResolvedLibrary(library.path);
       if (result is! ResolvedLibraryResult) {
         throw StateError('${library.path} could not be resolved.');
+      }
+      // A name from a package that is not found where the library is has
+      // no declaration, and would be left out of what the library names.
+      for (final unit in result.units) {
+        for (final directive
+            in unit.unit.directives.whereType<UriBasedDirective>()) {
+          final uri = Uri.tryParse(directive.uri.stringValue ?? '');
+          if (uri != null &&
+              uri.isScheme('package') &&
+              session.uriConverter.uriToPath(uri) == null) {
+            throw StateError('${library.path} names $uri, which is not '
+                'found from there. Run `dart pub get` in the package that '
+                'holds it.');
+          }
+        }
       }
       final settled = _Settled();
       for (final unit in result.units) {
