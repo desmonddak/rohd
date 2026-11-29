@@ -63,6 +63,40 @@ void main() {
     expect(after.stampFor(dependent), isNot(before.stampFor(dependent)));
   });
 
+  test('a check in the record kept with the package has passed', () {
+    LeanLedger withRecord() => LeanLedger(LeanProject.locate(package: package),
+        root: root, usesProvedRecord: true);
+    final record = LeanProject.locate(package: package).provedRecord;
+    expect(record.path, '${package.absolute.path}/test/formal/lean_proved.txt');
+
+    // Nothing is recorded, with the package or for the user.
+    final stamped = '${withRecord().stampFor(dependent)}\n$dependent';
+    expect(withRecord().lookup(stamped), isNull);
+
+    record
+      ..createSync(recursive: true)
+      ..writeAsStringSync('# What has passed.\n'
+          '${LeanLedger.provedHash(stamped)}\n');
+    final hits = LeanLedger.provedHits;
+    expect(withRecord().lookup(stamped)?.passed, isTrue);
+    expect(withRecord().hasCurrentPass(stamped), isTrue);
+    expect(LeanLedger.provedHits, hits + 2);
+    // Not by a ledger that is given a root of its own.
+    expect(ledger().lookup(stamped), isNull);
+    // Only exactly that text.
+    expect(withRecord().lookup('$stamped\n'), isNull);
+
+    // A file that the check imports changes its stamp, and so its text.
+    source('Mine/Beneath.lean').writeAsStringSync('def beneath := 2\n');
+    final restamped = '${withRecord().stampFor(dependent)}\n$dependent';
+    expect(restamped, isNot(stamped));
+    expect(withRecord().lookup(restamped), isNull);
+
+    // What Lean rejected for the user is not overridden.
+    withRecord().record(stamped, rejection: 'wrong');
+    expect(withRecord().lookup(stamped)?.passed, isFalse);
+  });
+
   test('how the project is set up sets every check aside', () {
     final before = ledger();
     final stamps = [before.stampFor(alone), before.stampFor(dependent)];

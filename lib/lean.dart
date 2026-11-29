@@ -15,3 +15,4 @@ export 'src/formal/complete_check.dart';
 export 'src/formal/lean_checks.dart';
 export 'src/formal/lean_engine.dart';
 export 'src/formal/lean_project.dart';
+export 'src/formal/lean_proved.dart';

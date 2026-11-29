@@ -28,7 +28,15 @@ class LeanProject {
   /// that project.
   final List<Directory> sources;
 
-  LeanProject._(this.directory, this.sources);
+  /// The root of the package whose checks are made in this project.
+  final Directory package;
+
+  LeanProject._(this.directory, this.sources, this.package);
+
+  /// The record, kept with the package's sources, of the checks its tests
+  /// make that Lean has passed: the SHA-256 of the text of each, one to a
+  /// line. See `LeanLedger`.
+  File get provedRecord => File('${package.path}/test/formal/lean_proved.txt');
 
   /// The Lake project holding ROHD's Lean library, as found in the `rohd`
   /// package that the running program resolves.
@@ -63,7 +71,7 @@ class LeanProject {
     final hasOwn = File('${own.path}/lakefile.toml').existsSync();
     if (hasOwn &&
         own.resolveSymbolicLinksSync() == rohd.resolveSymbolicLinksSync()) {
-      return LeanProject._(own, [own]);
+      return LeanProject._(own, [own], root);
     }
     final toolchain = File('${rohd.path}/lean-toolchain').readAsStringSync();
     final dependency = dependencyOf(root);
@@ -78,10 +86,10 @@ name = "Rohd"
 srcDir = "${rohd.resolveSymbolicLinksSync().replaceAll(r'\', '/')}"
 ''');
     if (!hasOwn) {
-      return LeanProject._(dependency, [rohd]);
+      return LeanProject._(dependency, [rohd], root);
     }
     _write(File('${own.path}/lean-toolchain'), toolchain);
-    return LeanProject._(own, [rohd, own]);
+    return LeanProject._(own, [rohd, own], root);
   }
 
   /// Makes [file] hold [contents], leaving it alone if it already does, and

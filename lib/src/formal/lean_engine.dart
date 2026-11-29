@@ -296,19 +296,70 @@ class LeanSession {
 /// those sets the record aside, and changing a file that the check does not
 /// import leaves it alone. The records are a [ResultStore] of the kind
 /// `lean`.
+///
+/// A proof holds wherever it is checked, so a package may also keep, with
+/// its sources, the checks its tests make that Lean has passed
+/// ([LeanProject.provedRecord]). A check listed there is taken to have
+/// passed where there is no record of it for the user, so that a new
+/// checkout makes only the checks that have changed. Only the SHA-256 of
+/// each text is kept, which stands for a check until all are made again:
+/// `ROHD_IGNORE_CACHE=1` disregards this record as it does the user's.
+/// `tool/validation/record_proofs.dart` writes it. It is not consulted by
+/// a ledger given a root, nor while [ResultStore.rootOverride] is set,
+/// which are for tests of the records themselves.
 class LeanLedger {
   final ResultStore _store;
 
   final LeanProject _project;
+
+  /// Whether the package's own record is consulted.
+  final bool _usesProved;
+
+  /// The package's record of checks that have passed, read when first
+  /// wanted.
+  late final Set<String> _proved = readProvedRecord(_project.provedRecord);
+
+  /// How many lookups in this process were answered by the package's
+  /// record of passed checks.
+  static int provedHits = 0;
+
+  /// What identifies the check that is the Lean file [text] in a package's
+  /// record of passed checks.
+  static String provedHash(String text) =>
+      sha256.convert(utf8.encode(text)).toString();
+
+  /// The hashes in [record], which has one to a line and comments that
+  /// begin with `#`; none if there is no such file.
+  static Set<String> readProvedRecord(File record) => record.existsSync()
+      ? {
+          for (final line in record.readAsLinesSync())
+            if (line.trim().isNotEmpty && !line.startsWith('#')) line.trim()
+        }
+      : {};
+
+  /// Notes in the file named by `ROHD_RECORD_PROOFS`, if any, that the
+  /// check [text] has passed, for `tool/validation/record_proofs.dart`.
+  static void _note(String text) {
+    final collecting = Platform.environment['ROHD_RECORD_PROOFS'];
+    if (collecting != null && collecting.isNotEmpty) {
+      // One short line, so that tests running at once do not mix theirs.
+      File(collecting)
+          .writeAsStringSync('${provedHash(text)}\n', mode: FileMode.append);
+    }
+  }
 
   /// The stamp for each list of imports asked about so far.
   final Map<String, String> _stamps = {};
 
   /// The record for the Lean [project], kept under [root] or else
   /// [ResultStore.defaultRoot].
-  LeanLedger(LeanProject project, {Directory? root})
+  ///
+  /// The package's own record of passed checks is consulted too, unless
+  /// [root] is given; [usesProvedRecord] says otherwise.
+  LeanLedger(LeanProject project, {Directory? root, bool? usesProvedRecord})
       : _store = ResultStore('lean', root: root),
-        _project = project;
+        _project = project,
+        _usesProved = usesProvedRecord ?? root == null;
 
   /// Where the records are kept.
   Directory get directory => _store.directory;
@@ -399,7 +450,24 @@ class LeanLedger {
   /// passed (`passed` is true), or as having been rejected in the way a
   /// test expected, with what Lean said. Null if there is no record of
   /// exactly [text].
-  ({bool passed, String output})? lookup(String text) => _store.lookup(text);
+  ({bool passed, String output})? lookup(String text) {
+    final known = _store.lookup(text);
+    final isolated = !_usesProved || ResultStore.rootOverride != null;
+    if (known != null) {
+      if (known.passed && !isolated) {
+        _note(text);
+      }
+      return known;
+    }
+    if (isolated ||
+        ResultStore.ignored ||
+        !_proved.contains(provedHash(text))) {
+      return null;
+    }
+    provedHits++;
+    _note(text);
+    return (passed: true, output: '');
+  }
 
   /// Whether this stamped check still passes under this ledger's libraries
   /// and toolchain, rather than merely having a record under some stamp.
@@ -408,8 +476,12 @@ class LeanLedger {
 
   /// Records that the check [text] passed, or with [rejection] that it was
   /// rejected as expected with that output.
-  void record(String text, {String? rejection}) =>
-      _store.record(text, passed: rejection == null, output: rejection ?? '');
+  void record(String text, {String? rejection}) {
+    _store.record(text, passed: rejection == null, output: rejection ?? '');
+    if (rejection == null && _usesProved && ResultStore.rootOverride == null) {
+      _note(text);
+    }
+  }
 
   /// Every recorded check made with the present libraries and toolchain:
   /// its text, and whether it is recorded as passed.
