@@ -1525,8 +1525,7 @@ void main() {
     );
   });
 
-  test('typed module definitions encode structure and constant reset identity',
-      () {
+  test('typed module definitions encode structure and reset identity', () {
     final sameShapeFirst = Mux<_TypedPacket>(Logic(),
         _TypedPacket(name: 'first_d1'), _TypedPacket(name: 'first_d0'));
     final sameShapeSecond = Mux<_TypedPacket>(Logic(),
@@ -1539,10 +1538,18 @@ void main() {
         reset: Logic(), resetValue: 0);
     final resetOne = FlipFlop<_TypedPacket>(Logic(), _TypedPacket(),
         reset: Logic(), resetValue: 1);
+    final resetPacket = _TypedPacket();
+    final typedReset = FlipFlop<_TypedPacket>(Logic(), _TypedPacket(),
+        reset: Logic(), resetValue: resetPacket);
+    final packedReset = FlipFlop<_TypedPacket>(Logic(), _TypedPacket(),
+        reset: Logic(), resetValue: Logic(width: resetPacket.width));
 
     expect(sameShapeFirst.definitionName, sameShapeSecond.definitionName);
     expect(sameShapeFirst.definitionName, isNot(differentShape.definitionName));
     expect(resetZero.definitionName, isNot(resetOne.definitionName));
+    expect(typedReset.definitionName, isNot(packedReset.definitionName),
+        reason: 'typed/unpacked and packed reset ports need distinct RTL '
+            'definitions even when their packed widths match');
   });
 
   test('FlipFlop exposes a scalar Logic output', () {

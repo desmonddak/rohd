@@ -285,10 +285,18 @@ class LeanChecks {
   /// The first is a check of the submodule alone and the second needs no
   /// search, so of a parent proved from contracts and tried with several
   /// submodules, only what is new is checked.
-  void addContractChecks(LeanModel model) {
-    add(model.abstracts!, model.linkCheck, suffix: 'Link', others: [model]);
+  /// With [kernelChecked], both the parent link and each child theorem
+  /// must use only Lean's permitted standard axioms.
+  void addContractChecks(LeanModel model, {bool kernelChecked = false}) {
+    final link = '${model.abstracts!.topName}_is_${model.topName}';
+    add(model.abstracts!,
+        '${model.linkCheck}${kernelChecked ? '\n#kernel_checked $link\n' : ''}',
+        suffix: 'Link', others: [model]);
     for (final obligation in model.contractObligations) {
-      add(obligation.model, obligation.body,
+      final theorem = '${obligation.model.topName}_meets_'
+          '${LeanSynthesizer.sanitizeIdentifier(obligation.contract.name)}';
+      final check = kernelChecked ? '\n#kernel_checked $theorem\n' : '';
+      add(obligation.model, '${obligation.body}$check',
           others: obligation.others,
           suffix: 'Meets_${obligation.contract.name}',
           imports: obligation.contract.imports,
@@ -843,6 +851,9 @@ String _bits(LogicValue value) => [
 /// [fallingEdge] is set) and observed before the sampling edge, and the
 /// registers start as `X`.
 ///
+/// Without [clock], a sequential [top] is observed after each settled input
+/// event, including any clock values explicitly supplied in the stimulus.
+///
 /// Returns `null` when Icarus Verilog is not installed.
 List<Map<String, LogicValue>>? systemVerilogFourState(
     Module top, List<Map<String, LogicValue>> stimulus,
@@ -980,6 +991,46 @@ String? leanFourStateGuards(
     }, standard?.call(inputs, simulated[index]) ?? simulated[index]);
   }
   return model.vectorGuards();
+}
+
+/// Replays settled input events and records every raw four-state ROHD output.
+///
+/// Unlike [rohdFourStateTrace], this does not add clock edges. Clock/reset
+/// transitions must be explicit events, separated from data changes.
+/// Call after [Simulator.reset] and before running the simulator.
+Future<List<Map<String, LogicValue>>> rohdEventTrace(
+    Module dut, List<Map<String, LogicValue>> events) async {
+  void drive(Logic port, LogicValue value) {
+    if (port is LogicStructure) {
+      var offset = 0;
+      for (final leaf in port.leafElements) {
+        drive(leaf, value.getRange(offset, offset + leaf.width));
+        offset += leaf.width;
+      }
+    } else {
+      final source = port.srcConnection;
+      if (source == null) {
+        throw StateError('Event input ${port.name} has no external driver.');
+      }
+      source.put(value);
+    }
+  }
+
+  final observed = <Map<String, LogicValue>>[];
+  for (final (j, input) in events.indexed) {
+    Simulator.registerAction(10 * j + 1, () {
+      input.forEach((name, value) => drive(dut.input(name), value));
+      unawaited(Simulator.postTick.first.then((_) {
+        observed.add({
+          for (final entry in dut.outputs.entries) entry.key: entry.value.value
+        });
+      }));
+    });
+  }
+  Simulator.setMaxSimTime(10 * events.length + 20);
+  await Simulator.run();
+  expect(observed, hasLength(events.length));
+  return observed;
 }
 
 /// Simulates [top] in ROHD's own simulator for one cycle of [clk] per entry

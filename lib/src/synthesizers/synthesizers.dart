@@ -4,6 +4,7 @@
 // 2021 September 22
 // Author: Max Korbel <max.korbel@intel.com>
 
+export 'lean/lean_parameterization.dart';
 export 'lean/lean_synthesizer.dart';
 export 'module_fingerprints.dart';
 export 'netlist/netlist.dart';

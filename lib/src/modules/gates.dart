@@ -1116,8 +1116,8 @@ class IndexGate extends Module with InlineSystemVerilog {
   /// The signal will be indexed by [index] as an output.
   /// [Module] is in-lined as SystemVerilog, it will use original[index], where
   /// target is index's int value
-  /// When, the [original] has width '1', [index] is ignored in the generated
-  /// SystemVerilog.
+  /// An unknown or out-of-range [index] selects `x`, including when [original]
+  /// has width 1.
   IndexGate(Logic original, Logic index) : super() {
     _originalName = 'original_${original.name}';
     _indexName = Naming.unpreferredName('index_${index.name}');
@@ -1160,12 +1160,12 @@ class IndexGate extends Module with InlineSystemVerilog {
     assert(inputs.length == 2, 'Gate has exactly two inputs.');
 
     final target = inputs[_originalName]!;
+    final idx = inputs[_indexName]!;
 
     if (_original.width == 1) {
-      return target;
+      return "(($idx == ${_index.width}'d0) ? $target : 1'bx)";
     }
 
-    final idx = inputs[_indexName]!;
     return '$target[$idx]';
   }
 }

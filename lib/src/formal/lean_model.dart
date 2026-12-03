@@ -81,11 +81,11 @@ class LeanDefinition {
 
   /// A definition without state that was written and not synthesized.
   LeanDefinition._written(
-      this.name, this.source, this.contentHash, this._modulePrefix)
+      this.name, this.source, this.contentHash, this._modulePrefix,
+      {this.widthParameters = const []})
       : _result = null,
         children = const [],
-        isSequential = false,
-        widthParameters = const [];
+        isSequential = false;
 
   /// Whether this definition is a transition system.
   final bool isSequential;
@@ -167,6 +167,7 @@ class LeanModel {
   /// Both versions of each intermediate definition rebuilt in a recursive
   /// abstraction. The link opens their wiring, not the contracted leaves.
   final Set<String> _nestedUnfold;
+  final _contractResults = Expando<LeanSynthesisResult>('contractSignatures');
 
   /// Generates the Lean model for [top], which must already be built, using
   /// [synthesizer] (defaulting to a [LeanSynthesizer] with default options).
@@ -295,11 +296,6 @@ class LeanModel {
   /// next states correspond.
   Future<LeanModel> abstracted(List<LeanContract> contracts,
       {String? name, bool recursive = false}) async {
-    if (synthesizer.genericWidths || synthesizer.fourState) {
-      throw LeanSynthesisException(
-          'A contract cannot yet stand for a submodule in a four-state '
-          'model or one with symbolic widths (${top.definitionName}).');
-    }
     if (recursive && abstracts != null) {
       throw LeanSynthesisException('Apply recursive contracts to the hardware '
           'model, not to an existing abstraction ($topName).');
@@ -351,6 +347,21 @@ class LeanModel {
             'other has none.');
       }
       final model = LeanModel._(reference, own, null, asChild: true);
+      final implementation = _contractResult(submodule);
+      final replacement = model.topDefinition.result;
+      if (implementation.widthParameters.join(' ') !=
+              replacement.widthParameters.join(' ') ||
+          implementation.hasExplicitParameters !=
+              replacement.hasExplicitParameters ||
+          implementation.requiresValidity != replacement.requiresValidity ||
+          [...submodule.inputs.keys, ...submodule.outputs.keys].any((port) =>
+              implementation.widthExpressionOf(port) !=
+              replacement.widthExpressionOf(port))) {
+        throw LeanSynthesisException(
+            'The contract ${contract.name} must preserve the symbolic '
+            'parameter names, port expressions and validity-evidence '
+            'interface of ${submodule.definitionName}.');
+      }
       // The parent is written by which outputs depend on which inputs
       // within a cycle, so a module and what it behaves as must agree.
       String shape(LeanSynthesizer by, Module of) => [
@@ -437,11 +448,15 @@ class LeanModel {
       // Unchanged edges keep their hardware definitions, even if a different
       // occurrence of that definition was opened elsewhere.
       final after = LeanDefinition._(
-          result, name, result.resolve(name, _finalNames), [
-        for (final c in result.childSynthNames) _finalNames[c]!,
-        for (final submodule in result.instanceNames.keys)
-          if (standIns[submodule] case final standIn?) standIn.name,
-      ], hash);
+          result,
+          name,
+          result.resolve(name, _finalNames),
+          [
+            for (final c in result.childSynthNames) _finalNames[c]!,
+            for (final submodule in result.instanceNames.keys)
+              if (standIns[submodule] case final standIn?) standIn.name,
+          ],
+          hash);
       if (!root) {
         unfold.addAll([before.name, after.name]);
         standing[after.name] = after;
@@ -468,7 +483,7 @@ class LeanModel {
 
   /// The definition that is what the terms of [contract] say [submodule]
   /// is, named by its content.
-  static LeanDefinition _written(
+  LeanDefinition _written(
       Module submodule, LeanContract contract, LeanSynthesizer synthesizer) {
     final terms = contract.outputs!(submodule);
     final missing =
@@ -479,17 +494,31 @@ class LeanModel {
           '${missing.join(', ')} of ${submodule.definitionName} is.');
     }
     const self = LeanSynthesisResult.selfToken;
-    final body = StringBuffer()..writeln('structure $self.Out where');
+    final result = _contractResult(submodule);
+    final parameters = result.widthParameters;
+    final structParams =
+        parameters.isEmpty ? '' : ' (${parameters.join(' ')} : Nat)';
+    final typeArgs = parameters.isEmpty ? '' : ' ${parameters.join(' ')}';
+    final body = StringBuffer();
+    if (result.hasExplicitParameters) {
+      body
+        ..writeln('def $self.Valid$structParams : Prop :=')
+        ..writeln('  ${result.validityExpression}')
+        ..writeln();
+    }
+    body.writeln('structure $self.Out$structParams where');
     for (final output in submodule.outputs.entries) {
       body.writeln('  ${LeanSynthesizer.sanitizeIdentifier(output.key)} : '
-          'BitVec ${output.value.width}');
+          '$_contractSignalType ${result.widthExpressionOf(output.key)}');
     }
     body.writeln();
     if (contract.opens.isNotEmpty) {
       body.writeln('open ${contract.opens.join(' ')} in');
     }
     body
-      ..writeln('def $self${_binders(submodule)} : $self.Out :=')
+      ..writeln('def $self${_parameterBinders(submodule)}'
+          '${_validityBinder(submodule, self, requiredOnly: true)}'
+          '${_binders(submodule)} : ($self.Out$typeArgs) :=')
       ..writeln('  { ${[
         for (final port in submodule.outputs.keys)
           '${LeanSynthesizer.sanitizeIdentifier(port)} := ${terms[port]}'
@@ -503,6 +532,7 @@ class LeanModel {
         [
           '-- Written from the contract ${contract.name}. Do not edit.',
           'import ${LeanSynthesizer.coreModule}',
+          if (isFourState) 'import Rohd.FourState',
           for (final module in contract.imports) 'import $module',
           '',
           'namespace $namespace',
@@ -512,7 +542,8 @@ class LeanModel {
           ''
         ].join('\n'),
         hash,
-        synthesizer.generatedModulePrefix);
+        synthesizer.generatedModulePrefix,
+        widthParameters: parameters);
   }
 
   /// What [submodule], which has a definition and is directly in [top],
@@ -528,14 +559,43 @@ class LeanModel {
       _finalNames[topDefinition.result.synthNameOf(submodule)]!;
 
   /// The inputs of [module] as the binders of a Lean theorem.
-  static String _binders(Module module) => module.inputs.entries.map((input) {
+  LeanSynthesisResult _contractResult(Module module) =>
+      _contractResults[module] ??= identical(module, top)
+          ? topDefinition.result
+          : LeanModel(module, synthesizer: synthesizer).topDefinition.result;
+
+  String _parameterBinders(Module module) {
+    final names = _contractResult(module).widthParameters;
+    return names.isEmpty ? '' : ' {${names.join(' ')} : Nat}';
+  }
+
+  String _typeArguments(Module module) =>
+      _contractResult(module).widthParameters.map((p) => ' $p').join();
+
+  String _namedParameters(Module module) =>
+      _contractResult(module).widthParameters.map((p) => ' ($p := $p)').join();
+
+  String _validityBinder(Module module, String name,
+          {bool requiredOnly = false}) =>
+      (_contractResult(module).requiresValidity ||
+              (!requiredOnly && _contractResult(module).hasExplicitParameters))
+          ? ' (hvalid : $name.Valid${_typeArguments(module)})'
+          : '';
+
+  String _validityArgument(Module module) =>
+      _contractResult(module).requiresValidity ? ' hvalid' : '';
+
+  String get _contractSignalType => isFourState ? 'Rohd.LV' : 'BitVec';
+
+  String _binders(Module module) => module.inputs.entries.map((input) {
         final name = LeanSynthesizer.sanitizeIdentifier(input.key);
         if (name == 's') {
           throw LeanSynthesisException(
               'An input of ${module.definitionName} is called s, which is '
               'what a state is called where contracts are checked.');
         }
-        return ' ($name : BitVec ${input.value.width})';
+        return ' ($name : $_contractSignalType '
+            '${_contractResult(module).widthExpressionOf(input.key)})';
       }).join();
 
   /// The inputs of [module] as the arguments of its definition.
@@ -551,10 +611,10 @@ class LeanModel {
       return given(opening.module);
     }
     final reference = opening.reference!;
-    final has = _closed.synthesizer.stateElements(opening.module);
+    final has = _closed._contractResult(opening.module).modelStateElements;
     final fields = <String>[];
     for (final field
-        in reference.synthesizer.stateElements(reference.top).entries) {
+        in reference.topDefinition.result.modelStateElements.entries) {
       if (field.value is! Logic || has[field.key] is! Logic) {
         throw LeanSynthesisException(
             'What the contract ${opening.contract.name} gives '
@@ -574,7 +634,8 @@ class LeanModel {
   ({String declarations, Map<String, String> claims}) _behavesAs(
       LeanOpening opening, String impl) {
     final module = opening.module;
-    final args = _arguments(module);
+    final named = _namedParameters(module);
+    final args = '$named${_validityArgument(module)}${_arguments(module)}';
     final reference = opening.reference;
     if (reference == null) {
       final terms = opening.contract.outputs!(module);
@@ -589,36 +650,58 @@ class LeanModel {
     }
     final as = opening.name;
     final asArgs = _arguments(reference.top);
+    final regionCheck = reference.topDefinition.result.hasExplicitParameters
+        ? '''
+theorem ${impl}_reference_valid${_parameterBinders(module)}
+    (hvalid : $impl.Valid${_typeArguments(module)}) :
+    $as.Valid${_typeArguments(module)} := by
+  simp only [$impl.Valid, $as.Valid] at *
+  omega
+'''
+        : '';
+    final refValidity = reference.topDefinition.result.requiresValidity
+        ? ' (${impl}_reference_valid hvalid)'
+        : '';
+    final asCall = '$as$named$refValidity';
+    final cycleCall = '$as.cycle$named$refValidity';
+    final absCall = '${impl}_corresponds$named';
     if (!reference.isSequential) {
       return (
-        declarations: '',
+        declarations: regionCheck,
         claims: {
           for (final port
               in module.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier))
-            port: '($impl$args).$port = ($as$asArgs).$port'
+            port: '($impl$args).$port = ($asCall$asArgs).$port'
         }
       );
     }
     final abs = '${impl}_corresponds';
+    final stateArgs = _typeArguments(module);
     return (
       declarations: '''
+$regionCheck
 /-- The state of ${reference.top.definitionName} that corresponds to a state
 of ${module.definitionName}. -/
-def $abs (s : $impl.State) : $as.State :=
+def $abs${_parameterBinders(module)}
+    (s : $impl.State$stateArgs) : $as.State$stateArgs :=
   ${_stateMap(opening)}
 ''',
       claims: {
         for (final port
             in module.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier))
-          'out_$port': '($impl.cycle s$args).out.$port = '
-              '($as.cycle ($abs s)$asArgs).out.$port',
+          'out_$port': '($impl.cycle$named${_validityArgument(module)}'
+              ' s${_arguments(module)}).out.$port = '
+              '($cycleCall ($absCall s)$asArgs).out.$port',
         for (final port
             in (reference.synthesizer.mooreOutputs(reference.top).toList()
                   ..sort())
                 .map(LeanSynthesizer.sanitizeIdentifier))
-          'moore_$port': '($impl.moore s).$port = ($as.moore ($abs s)).$port',
-        'next': '$abs ($impl.cycle s$args).next = '
-            '($as.cycle ($abs s)$asArgs).next',
+          'moore_$port':
+              '($impl.moore$named${_validityArgument(module)} s).$port'
+                  ' = ($as.moore$named$refValidity ($absCall s)).$port',
+        'next': '$absCall ($impl.cycle$named${_validityArgument(module)}'
+            ' s${_arguments(module)}).next = '
+            '($cycleCall ($absCall s)$asArgs).next',
       }
     );
   }
@@ -649,8 +732,10 @@ def $abs (s : $impl.State) : $as.State :=
             final reference = opening.reference;
             final behaves = _behavesAs(opening, model.topName);
             final contract = opening.contract;
-            final state =
-                model.isSequential ? ' (s : ${model.topName}.State)' : '';
+            final state = model.isSequential
+                ? ' (s : ${model.topName}.State'
+                    '${_typeArguments(opening.module)})'
+                : '';
             final unfold = [
               ...model.unfoldNames,
               if (reference != null) ...reference.unfoldNames,
@@ -667,9 +752,11 @@ def $abs (s : $impl.State) : $as.State :=
               body: '''
 ${behaves.declarations}
 /-- ${opening.module.definitionName} meets the contract ${contract.name}. -/
-theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.name)}$state${_binders(opening.module)} :
+theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.name)}${_parameterBinders(opening.module)}${_validityBinder(opening.module, model.topName)}$state${_binders(opening.module)} :
     ${behaves.claims.values.join(' ∧\n    ')} := by
-  (try simp only [${unfold.join(', ')}]) <;> bv_decide
+  (try simp only [${unfold.join(', ')}]) <;> (
+    ${contract.proof.replaceAll('\n', '\n    ')}
+  )
 '''
             );
           }()
@@ -716,7 +803,10 @@ theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.nam
       final sequential = opening.reference?.isSequential ?? false;
       for (final claim in behaves.claims.entries) {
         final over = [
-          if (sequential) ' (s : $child.State)',
+          _parameterBinders(opening.module),
+          _validityBinder(opening.module, child),
+          if (sequential)
+            ' (s : $child.State${_typeArguments(opening.module)})',
           if (!claim.key.startsWith('moore_')) _binders(opening.module),
         ].join();
         hypotheses['h_${child}_${claim.key}'] =
@@ -724,16 +814,33 @@ theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.nam
       }
     }
     final was = closed.topName;
+    final validityDefinitions = {
+      for (final definition in [...closed.definitions, ...definitions])
+        if (definition._result?.hasExplicitParameters ?? false)
+          '${definition.name}.Valid'
+    };
+    final discharge = validityDefinitions.isEmpty
+        ? ''
+        : ' (disch := (simp only '
+            '[${validityDefinitions.join(', ')}] at hvalid ⊢; '
+            "repeat' apply And.intro <;> omega))";
+    final named = _namedParameters(top);
     final applied = _arguments(top);
+    final validity = _validityArgument(top);
+    final abstractValidity = topDefinition.result.requiresValidity
+        ? ' (by have := hvalid; '
+            'simp only [$was.Valid, $topName.Valid] at *; omega)'
+        : '';
+    final stateArgs = _typeArguments(top);
     final outputs =
         top.outputs.keys.map(LeanSynthesizer.sanitizeIdentifier).toList();
     final List<String> claims;
     var state = '';
     if (!isSequential) {
-      claims = [
-        for (final output in outputs)
-          '($was$applied).$output = ($topName$applied).$output'
-      ];
+      claims = outputs
+          .map((output) => '($was$named$validity$applied).$output = '
+              '($topName$named$abstractValidity$applied).$output')
+          .toList();
       unfold.addAll([was, topName]);
     } else {
       // Each state of this model is the state of the hardware that holds
@@ -741,9 +848,9 @@ theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.nam
       // corresponds to the state of a submodule that is replaced.
       final here = topDefinition.result;
       final there = closed.topDefinition.result;
-      final placed = closed.synthesizer.stateElements(top);
+      final placed = closed.topDefinition.result.modelStateElements;
       final fields = <String>[];
-      for (final field in synthesizer.stateElements(top).entries) {
+      for (final field in topDefinition.result.modelStateElements.entries) {
         final String from;
         if (field.value is Logic) {
           final register = placed.entries
@@ -764,15 +871,18 @@ theorem ${model.topName}_meets_${LeanSynthesizer.sanitizeIdentifier(contract.nam
       final abs = '${was}_corresponds';
       declarations[was] = '''
 /-- The state of $topName that corresponds to a state of $was. -/
-def $abs (s : $was.State) : $topName.State :=
+def $abs${_parameterBinders(top)}
+    (s : $was.State$stateArgs) : $topName.State$stateArgs :=
   { ${fields.join(', ')} }
 ''';
-      state = ' (s : $was.State)';
-      final cycle = '($topName.cycle ($abs s)$applied)';
+      state = ' (s : $was.State$stateArgs)';
+      final cycle =
+          '($topName.cycle$named$abstractValidity ($abs$named s)$applied)';
+      final implCycle = '($was.cycle$named$validity s$applied)';
       claims = [
         for (final output in outputs)
-          '($was.cycle s$applied).out.$output = $cycle.out.$output',
-        '$abs ($was.cycle s$applied).next = $cycle.next',
+          '$implCycle.out.$output = $cycle.out.$output',
+        '$abs$named $implCycle.next = $cycle.next',
       ];
       unfold.addAll(['$was.cycle', '$topName.cycle', abs]);
     }
@@ -781,9 +891,9 @@ ${declarations.values.join('\n')}
 /-- $was is ${top.definitionName} with each submodule that a contract stands
 for replaced by what the contract says it behaves as, if each meets it. -/
 theorem ${was}_is_$topName
-${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}   $state${_binders(top)} :
+${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}   ${_parameterBinders(top)}${_validityBinder(top, was)}$state${_binders(top)} :
     ${claims.join(' ∧\n    ')} := by
-  ${claims.length < 2 ? '' : 'refine ⟨${List.filled(claims.length, '?_').join(', ')}⟩ <;> '}(simp only [${[
+  ${claims.length < 2 ? '' : 'refine ⟨${List.filled(claims.length, '?_').join(', ')}⟩ <;> '}(simp$discharge only [${[
       ...unfold,
       ...hypotheses.keys
     ].join(', ')}] <;> rfl)
@@ -810,7 +920,8 @@ ${hypotheses.entries.map((h) => '    (${h.key} : ${h.value})\n').join()}   $stat
   /// about a four-state model.
   static const List<String> fourStateDefinitions = [
     'Rohd.LV.ofBV', 'Rohd.LV.allX', 'Rohd.LV.known', 'Rohd.LV.isTrue', //
-    'Rohd.LV.same', 'Rohd.LV.ite', 'Rohd.LV.guard', 'Rohd.LV.not',
+    'Rohd.LV.same', 'Rohd.LV.edge', 'Rohd.LV.ite', 'Rohd.LV.guard',
+    'Rohd.LV.not',
     'Rohd.LV.and', 'Rohd.LV.or',
     'Rohd.LV.xor', 'Rohd.LV.andR', 'Rohd.LV.orR', 'Rohd.LV.eq',
     'Rohd.LV.ne', 'Rohd.LV.shlN', 'Rohd.LV.shrN', 'Rohd.LV.sarN',
@@ -1091,7 +1202,8 @@ end $namespace
   /// Records a vector observed elsewhere (in a SystemVerilog simulation of
   /// [top], for instance): the value of every input and output, by port
   /// name. For a sequential [top] the vectors are consecutive cycles from
-  /// the start of that simulation.
+  /// the start of that simulation, or consecutive settled input events when
+  /// [LeanSynthesizer.eventDriven] is enabled.
   void addVector(
       Map<String, LogicValue> inputs, Map<String, LogicValue> outputs) {
     LogicValue of(Map<String, LogicValue> values, String port, Logic signal) {
@@ -1213,7 +1325,8 @@ end $namespace
             '${_columns * inputs.length} $width "')
         ..writeln(_vectorRows(chunk))
         ..writeln('").any (·.all fun (v, e) =>')
-        ..writeln('  let y := $topName$args')
+        ..writeln(
+            '  let y := $topName$_explicitWidthArgs$_concreteValidity$args')
         ..writeln('  $_outputsAgree)');
     }
     return buf.toString();
@@ -1223,14 +1336,19 @@ end $namespace
   /// width parameters, as Lean application arguments.
   String get _concreteWidthArgs {
     final result = topDefinition.result;
-    final args = StringBuffer();
-    for (final parameter in result.widthParameters) {
-      final port = top.inputs.entries
-          .firstWhere((e) => result.widthParameterOf(e.key) == parameter);
-      args.write(' ${port.value.width}');
-    }
-    return args.toString();
+    return result.widthParameterValues.values.map((value) => ' $value').join();
   }
+
+  String get _explicitWidthArgs => topDefinition.result.hasExplicitParameters
+      ? topDefinition.result.widthParameterValues.entries
+          .map((entry) => ' (${entry.key} := ${entry.value})')
+          .join()
+      : '';
+
+  String get _concreteValidity => topDefinition.result.requiresValidity
+      ? ' (by unfold $topName.Valid; decide'
+          ' : $topName.Valid$_concreteWidthArgs)'
+      : '';
 
   /// The top definition's structure [suffix], applied to concrete widths.
   String _topType(String suffix) {
@@ -1261,7 +1379,8 @@ end $namespace
       ..writeln('").any fun $label =>')
       ..writeln('  let inputs : List ${_topType('In')} :=')
       ..writeln('    $label.map fun (v, _) => ${_inputsDecoded(0)}')
-      ..writeln('  (($topName.run $topName.init inputs).zip $label).all')
+      ..writeln('  (($topName.run$_explicitWidthArgs$_concreteValidity'
+          ' $topName.init inputs).zip $label).all')
       ..writeln('    fun (y, _, e) => $_outputsAgree');
     return buf.toString();
   }
@@ -1621,7 +1740,8 @@ end $namespace
         ..writeln('  let i : ${_topType('In')} := ${_inputsDecoded(registers)}')
         ..writeln('  let o : ${_topType('Out')} := { $outputs }')
         ..writeln('  let n : ${_topType('State')} := ${_stateDecoded(nextAt)}')
-        ..writeln('  $topName.cycleIn s i == { out := o, next := n })');
+        ..writeln('  $topName.cycleIn$_explicitWidthArgs$_concreteValidity'
+            ' s i == { out := o, next := n })');
     }
     return buf.toString();
   }

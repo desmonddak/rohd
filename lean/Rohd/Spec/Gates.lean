@@ -162,6 +162,20 @@ theorem slice_bit (a : BitVec w) (start n i : Nat) :
       (decide (i < n) && a.getLsbD (start + i)) := by
   simp
 
+/-- Reversed slices retain symbolic bounds and reverse only the selected bits. -/
+theorem reverse_slice_bit (a : BitVec w) (start n i : Nat) :
+    (BitVec.extractLsb' start n a).reverse.getLsbD i =
+      (decide (i < n) && a.getLsbD (start + (n - 1 - i))) := by
+  rw [BitVec.getLsbD_reverse, BitVec.getMsbD_eq_getLsbD]
+  by_cases hi : i < n
+  · have hindex : n - 1 - i < n := by omega
+    simp [hi, hindex]
+  · simp [hi]
+
+theorem reverse_slice_involution (a : BitVec w) (start n : Nat) :
+    (BitVec.extractLsb' start n a).reverse.reverse =
+      BitVec.extractLsb' start n a := BitVec.reverse_reverse_eq
+
 /-- Concatenation places the left operand above the right one. -/
 theorem concat_toNat (a : BitVec w) (b : BitVec m) :
     (a ++ b).toNat = a.toNat * 2 ^ m + b.toNat := by

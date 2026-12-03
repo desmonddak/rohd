@@ -28,6 +28,17 @@ variable {w m n : Nat}
 /-- A fully known vector. -/
 def ofBV (a : BitVec w) : LV w := ⟨a, 0#w⟩
 
+/-- Width equality transports both rails without resizing or losing X/Z. -/
+def cast (h : w = m) (a : LV w) : LV m :=
+  ⟨a.val.cast h, a.inv.cast h⟩
+
+@[simp] theorem cast_self (a : LV w) (h : w = w) : cast h a = a := by
+  cases a
+  rfl
+
+@[simp] theorem cast_val (h : w = m) (a : LV w) : (cast h a).val = a.val.cast h := rfl
+@[simp] theorem cast_inv (h : w = m) (a : LV w) : (cast h a).inv = a.inv.cast h := rfl
+
 /-- The vector whose every bit is `X`. -/
 def allX (w : Nat) : LV w := ⟨0#w, BitVec.allOnes w⟩
 
@@ -42,6 +53,24 @@ def isTrue (c : LV 1) : Bool := c.val == 1#1 && c.inv == 0#1
 /-- Four-state identity (`===`): every bit is in the same state. A `case`
 item is selected this way. -/
 def same (a b : LV w) : Bool := a.val == b.val && a.inv == b.inv
+
+/-- SystemVerilog edges: 0→X/Z and X/Z→1 are rising edges; the dual
+transitions are falling edges. X↔Z is neither. -/
+def edge (rising : Bool) (before after : LV 1) : Bool :=
+  let origin := if rising then same before (ofBV 0#1) else isTrue before
+  let dest := if rising then isTrue after else same after (ofBV 0#1)
+  (origin && (dest || !after.known)) || (!before.known && dest)
+
+theorem edge_known (rising : Bool) (before after : BitVec 1) :
+    edge rising (ofBV before) (ofBV after) =
+      if rising then before == 0#1 && after == 1#1
+      else before == 1#1 && after == 0#1 := by
+  cases rising <;> simp [edge, same, isTrue, known, ofBV]
+
+@[simp] theorem edge_self (rising : Bool) (a : LV 1) :
+    edge rising a a = false := by
+  by_cases hi : a.inv = 0#1 <;> by_cases hv : a.val = 0#1 <;>
+    cases rising <;> simp [edge, same, isTrue, known, ofBV, hi, hv]
 
 /-- One of two vectors. Selection is made on each of the two bit vectors,
 so that it needs no decision procedure and stays within what `bv_decide`
@@ -124,6 +153,8 @@ def index (a : LV w) (i : LV m) : LV 1 :=
 
 def extract (start len : Nat) (a : LV w) : LV len :=
   ⟨a.val.extractLsb' start len, a.inv.extractLsb' start len⟩
+
+def reverse (a : LV w) : LV w := ⟨a.val.reverse, a.inv.reverse⟩
 
 def append (a : LV n) (b : LV m) : LV (n + m) :=
   ⟨a.val ++ b.val, a.inv ++ b.inv⟩

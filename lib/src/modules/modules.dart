@@ -4,6 +4,8 @@
 // 2021 September 22
 // Author: Max Korbel <max.korbel@intel.com>
 
+export 'array_index.dart';
+export 'array_map.dart';
 export 'bus.dart';
 export 'clkgen.dart';
 export 'conditionals/conditionals.dart';

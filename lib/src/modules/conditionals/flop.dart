@@ -366,7 +366,7 @@ String _structuredFlipFlopResetIdentity(
     return 'N';
   }
   if (hasResetPort) {
-    return 'RP';
+    return resetValue is LogicStructure ? 'RT' : 'RP';
   }
   final value = LogicValue.of(resetValue ?? 0, width: structure.width);
   return 'RC${value.toRadixString(includeWidth: false, sepChar: '')}';
@@ -428,7 +428,9 @@ class _StructuredFlipFlop<LogicType extends Logic> extends FlipFlop<LogicType> {
     final localEnable = en == null ? null : addInput('en', en);
     final localReset = reset == null ? null : addInput('reset', reset);
     final localResetValue = reset != null && resetValue is Logic
-        ? addInput('resetValue', resetValue, width: d.width)
+        ? resetValue is LogicStructure
+            ? addTypedInput('resetValue', resetValue)
+            : addInput('resetValue', resetValue, width: d.width)
         : null;
     q = addTypedOutput(
       'q',
@@ -443,9 +445,11 @@ class _StructuredFlipFlop<LogicType extends Logic> extends FlipFlop<LogicType> {
       final leafData = localD is LogicStructure
           ? localD.leafElements[index]
           : localD.getRange(offset, offset + width);
-      final leafResetValue = localResetValue != null
-          ? localResetValue.getRange(offset, offset + width)
-          : constantResetValue?.getRange(offset, offset + width);
+      final leafResetValue = localResetValue is LogicStructure
+          ? localResetValue.leafElements[index]
+          : localResetValue != null
+              ? localResetValue.getRange(offset, offset + width)
+              : constantResetValue?.getRange(offset, offset + width);
       leaf <=
           flop<Logic>(
             localClock,

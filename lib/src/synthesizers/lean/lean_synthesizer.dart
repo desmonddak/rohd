@@ -57,13 +57,20 @@ class LeanContract {
   /// The definitions in the terms that a proof unfolds.
   final List<String> specifications;
 
+  /// Tactics completing each checked refinement after definitions unfold.
+  ///
+  /// The default targets finite bitvectors. Symbolic contracts should give
+  /// width-independent tactics such as `simp` or apply general lemmas.
+  final String proof;
+
   /// A contract called [name] that says what each output is.
   const LeanContract(this.name,
       {required this.appliesTo,
       required Map<String, String> Function(Module module) this.outputs,
       this.imports = const [],
       this.opens = const [],
-      this.specifications = const []})
+      this.specifications = const [],
+      this.proof = 'bv_decide'})
       : reference = null,
         stateMap = null;
 
@@ -71,7 +78,8 @@ class LeanContract {
   const LeanContract.reference(this.name,
       {required this.appliesTo,
       required Module Function(Module module) this.reference,
-      this.stateMap})
+      this.stateMap,
+      this.proof = 'bv_decide'})
       : outputs = null,
         imports = const [],
         opens = const [],
@@ -143,8 +151,8 @@ class LeanSynthesizer extends Synthesizer {
   ///
   /// Such a signal flows only through module ports, [Mux] data inputs,
   /// [FlipFlop]s, conditional assignments, constants, and the bitwise,
-  /// arithmetic, comparison, reduction (AND and OR) and shift gates. Slicing,
-  /// concatenating, extending, indexing, or XOR-reducing a signal fixes its
+  /// arithmetic, comparison, reduction, dynamic-index and shift gates. Slicing,
+  /// concatenating or extending a signal fixes its
   /// width. Each group of connected symbolic signals shares one implicit
   /// `Nat` parameter (named `w_<port>` after its first input port), so a
   /// theorem proved about the generated definition holds for every width.
@@ -154,6 +162,41 @@ class LeanSynthesizer extends Synthesizer {
   /// content hash): a generator that chooses a constant, a shift amount or
   /// a structure from the width yields a different one.
   final bool genericWidths;
+
+  /// Explicit generator parameters and viable-region constraints per module.
+  ///
+  /// Unlike [genericWidths], this retains declared dependent widths and
+  /// parameter-dependent slice bounds, replication counts, and independently
+  /// declared fields of fixed structured layouts. Expressions are checked
+  /// against the built configuration; they are never guessed
+  /// from coincidentally equal integer widths. Unannotated modules continue
+  /// to follow [genericWidths].
+  ///
+  /// Also supports [fourState], transporting both rails through equal-width
+  /// casts, symbolic wiring and fixed structured layouts. Symbolic-width
+  /// invalid constants must be uniformly X or Z; mixed invalid-bit patterns
+  /// require concrete widths. This also composes with [eventDriven].
+  final LeanParameterization? Function(Module module)? parameterization;
+
+  /// Whether a step consumes an input event instead of an assumed clock edge.
+  ///
+  /// Tracks previous clock/reset levels. Registers update only on their
+  /// declared edges, including asynchronous assertion; release alone holds
+  /// their state. Clocks connect directly to module inputs; reset inputs may
+  /// also pass through inversion for active-low reset. Models
+  /// start with low trigger history and do not model derived-clock glitches,
+  /// delta cycles, or metastability. With [fourState], direct-input clock and
+  /// asynchronous-reset triggers follow SystemVerilog X/Z edge rules.
+  /// Dynamic asynchronous reset values are sampled on triggering events,
+  /// not followed between edges. ROHD's invalid-trigger
+  /// poisoning is a separate interpretation, not the generated model's edge
+  /// rule.
+  ///
+  /// `cycle.out` observes the pre-event state without a reset-level mask for
+  /// four-state models or dynamic reset values. Legacy two-state constant
+  /// resets retain their visible reset level.
+  /// `run` instead records settled outputs after each event's state update.
+  final bool eventDriven;
 
   /// Whether signals are modeled as four-state vectors (`Rohd.LV`), each
   /// bit `0`, `1`, `X`, or `Z`, following the SystemVerilog rules for the
@@ -166,7 +209,8 @@ class LeanSynthesizer extends Synthesizer {
   ///
   /// Not modeled: a [Combinational] receiver left unassigned on some path
   /// (a latch in SystemVerilog) is `X` there, and an asynchronous reset is
-  /// modeled only while it is known.
+  /// modeled only while it is known in cycle mode. Four-state [eventDriven]
+  /// models instead track clock and reset events, including X/Z transitions.
   ///
   /// Four-state definitions are named with [definitionSuffix], so that the
   /// two-state and four-state models of a design can be used together.
@@ -190,6 +234,8 @@ class LeanSynthesizer extends Synthesizer {
     this.genericWidths = false,
     this.fourState = false,
     this.plainLocals = false,
+    this.parameterization,
+    this.eventDriven = false,
   });
 
   /// The Lean module defining four-state vectors.
@@ -237,8 +283,16 @@ class LeanSynthesizer extends Synthesizer {
   ///
   /// A value is either the [Logic] whose simulated value is that register's
   /// contents, or the child [Module] whose own state the field contains.
-  Map<String, Object> stateElements(Module module) =>
-      Map.unmodifiable(_stateElements[module] ?? const {});
+  ///
+  /// Event histories have no physical register counterpart; this operation
+  /// rejects [eventDriven] models rather than return an incomplete state map.
+  Map<String, Object> stateElements(Module module) {
+    if (eventDriven) {
+      throw LeanSynthesisException('Physical register-state capture does not '
+          'include event history. Replay event vectors instead.');
+    }
+    return Map.unmodifiable(_stateElements[module] ?? const {});
+  }
 
   void _ensureModeled(Module module) {
     if (_mooreOutputs[module] == null) {
@@ -265,6 +319,8 @@ class LeanSynthesizer extends Synthesizer {
       library: library,
       invalidConstantsAsZero: invalidConstantsAsZero,
       genericWidths: genericWidths,
+      parameterization: parameterization,
+      eventDriven: eventDriven,
       fourState: fourState,
       plainLocals: plainLocals);
 
@@ -294,6 +350,7 @@ class LeanSynthesizer extends Synthesizer {
       module is ARShift ||
       module is LShift ||
       module is Mux ||
+      module is ArrayIndex ||
       module is BusSubset ||
       module is Concat ||
       module is ReplicationOp ||
@@ -347,7 +404,8 @@ class LeanSynthesizer extends Synthesizer {
       module.subModules.any(isSequential);
 
   @override
-  bool generatesDefinition(Module module) => !isInlinedPrimitive(module);
+  bool generatesDefinition(Module module) =>
+      module is ArrayIndex || !isInlinedPrimitive(module);
 
   @override
   SynthesisResult synthesize(Module module,
@@ -407,6 +465,49 @@ class LeanSynthesisResult extends SynthesisResult {
   /// declaration order; empty unless [LeanSynthesizer.genericWidths] found
   /// signals whose width can be symbolic.
   List<String> get widthParameters => List.unmodifiable(_builder.widthParams);
+
+  /// Values instantiating the symbolic parameters in this built configuration.
+  Map<String, int> get widthParameterValues =>
+      Map.unmodifiable(_builder.classes?.declaration?.values ??
+          {
+            for (final parameter in widthParameters)
+              parameter: module.inputs.values
+                  .firstWhere(
+                      (input) => _builder.widthParamOf(input) == parameter)
+                  .width
+          });
+
+  /// Whether this definition has explicit parameter provenance.
+  bool get hasExplicitParameters => _builder.classes?.declaration != null;
+
+  /// Whether model functions take evidence of the generated `Valid` region.
+  bool get requiresValidity => _builder.requiresValidity;
+
+  /// The generated region proposition, without binding its parameters.
+  String? get validityExpression {
+    if (!hasExplicitParameters) {
+      return null;
+    }
+    final constraints =
+        _builder._regionConstraints.map((c) => c.lean).toSet().join(' ∧ ');
+    return constraints.isEmpty ? 'True' : constraints;
+  }
+
+  /// Model state fields, including event histories and nested child state.
+  ///
+  /// Unlike physical register capture, this includes trigger input signals
+  /// as the identities of their previous-level fields.
+  Map<String, Object> get modelStateElements =>
+      Map.unmodifiable(_builder._stateElementOf);
+
+  /// A port's width as a Lean expression, including dependent expressions.
+  String widthExpressionOf(String name) {
+    final port = module.inputs[name] ?? module.outputs[name];
+    if (port == null) {
+      throw ArgumentError.value(name, 'name', 'Not a module port.');
+    }
+    return _builder._w(port);
+  }
 
   /// The Lean identifier used for each input port, keyed by port name.
   Map<String, String> get inputIdentifiers => {
@@ -488,16 +589,89 @@ class _WidthSignature {
 
   /// The parameter index of every symbolic-width port.
   final Map<Logic, int> parameterOf;
+  final LeanParameterization? declaration;
+  final Map<Logic, LeanWidthExpr> expressions;
+  final List<LeanParameterPredicate> constraints;
+  final bool requiresValidity;
 
-  _WidthSignature(this.representatives, this.parameterOf);
+  _WidthSignature(this.representatives, this.parameterOf)
+      : declaration = null,
+        expressions = const {},
+        constraints = const [],
+        requiresValidity = false;
+
+  _WidthSignature.explicit(this.declaration, this.expressions, this.constraints,
+      {required this.requiresValidity})
+      : representatives = const [],
+        parameterOf = const {};
 }
 
 /// Union-find over signals that must share a width, tracking which classes
 /// are forced to a concrete width by a use that depends on the width.
 class _WidthClasses {
+  final LeanParameterization? declaration;
+  final Map<LogicStructure, List<LeanWidthExpr>> arrayDimensions =
+      Map.identity();
   final Map<Logic, Logic> _parent = Map.identity();
   final Set<Logic> _concrete = Set.identity();
   final Set<Logic> _withInput = Set.identity();
+  final Map<Logic, LeanWidthExpr> _resolved = Map.identity();
+  final Map<
+      Logic,
+      ({
+        List<Logic> inputs,
+        LeanWidthExpr Function(List<LeanWidthExpr>) build
+      })> _recipes = Map.identity();
+  final Map<Logic, LeanWidthExpr> _declared = Map.identity();
+  final List<({LeanWidthExpr left, LeanWidthExpr right})> equalities = [];
+  final Set<Logic> _transportSignals = Set.identity();
+
+  bool needsTransport(Logic signal) =>
+      _transportSignals.any((other) => identical(root(other), root(signal)));
+
+  _WidthClasses([this.declaration]) {
+    _declared.addAll(declaration?.widths ?? {});
+    arrayDimensions.addAll(declaration?.arrayDimensions ?? {});
+  }
+
+  void declareDimensions(LogicStructure array, List<LeanWidthExpr> dimensions) {
+    final old = arrayDimensions[array];
+    if (old != null &&
+        (old.length != dimensions.length ||
+            Iterable<int>.generate(old.length)
+                .any((i) => old[i].equalityKey != dimensions[i].equalityKey))) {
+      throw LeanSynthesisException(
+          'Conflicting symbolic array dimensions for ${array.name}.');
+    }
+    arrayDimensions[array] = dimensions;
+  }
+
+  void declare(Logic signal, LeanWidthExpr expression) {
+    if (!frozen) {
+      final previous = _declared[signal];
+      if (previous != null &&
+          previous.equalityKey != expression.equalityKey &&
+          declaration?.widthEqualityProof == null) {
+        throw LeanSynthesisException(
+            'Conflicting symbolic widths for ${signal.name}.');
+      }
+      if (previous != null && previous.lean != expression.lean) {
+        equalities.add((left: previous, right: expression));
+        _transportSignals.add(signal);
+      }
+      _declared[signal] = expression;
+    }
+  }
+
+  void derive(Logic signal, List<Logic> inputs,
+      LeanWidthExpr Function(List<LeanWidthExpr>) build) {
+    if (!frozen) {
+      _recipes[signal] = (inputs: inputs, build: build);
+    }
+  }
+
+  LeanWidthExpr expressionOf(Logic signal) =>
+      _resolved[root(signal)] ?? LeanWidthExpr.constant(signal.width);
 
   /// Once frozen, the classes no longer change and may be queried.
   bool frozen = false;
@@ -543,6 +717,66 @@ class _WidthClasses {
   /// Fixes the classes; only classes containing one of [inputs] may remain
   /// symbolic, since their width must be inferable from an argument.
   void freeze(Iterable<Logic> inputs) {
+    final explicit = declaration;
+    if (explicit != null) {
+      for (final entry in explicit.values.entries) {
+        if (entry.value < 0) {
+          throw LeanSynthesisException(
+              'Parameter ${entry.key} must be a natural number.');
+        }
+      }
+      final visiting = Set<Logic>.identity();
+      LeanWidthExpr resolve(Logic signal) {
+        final r = root(signal);
+        final cached = _resolved[r];
+        if (cached != null) {
+          return cached;
+        }
+        if (!visiting.add(r)) {
+          throw LeanSynthesisException(
+              'Cyclic dependent-width equations at ${signal.name}.');
+        }
+        final candidates = [
+          for (final entry in _declared.entries)
+            if (identical(root(entry.key), r)) entry.value,
+          for (final entry in _recipes.entries)
+            if (identical(root(entry.key), r))
+              entry.value.build(entry.value.inputs.map(resolve).toList()),
+        ];
+        final expression =
+            candidates.firstOrNull ?? LeanWidthExpr.constant(signal.width);
+        if (explicit.widthEqualityProof == null &&
+            candidates
+                .any((other) => other.equalityKey != expression.equalityKey)) {
+          throw LeanSynthesisException('Incompatible dependent-width '
+              'expressions at ${signal.name}: '
+              '${candidates.map((e) => e.lean).join(', ')}. '
+              'No unconditional algebraic width equality was established.');
+        }
+        for (final other in candidates) {
+          if (other.lean != expression.lean) {
+            equalities.add((left: other, right: expression));
+            _transportSignals.add(signal);
+          }
+          if (other.evaluate(explicit.values) != BigInt.from(signal.width)) {
+            throw LeanSynthesisException(
+                'Declared width ${other.lean} does not match ${signal.name}.');
+          }
+        }
+        if (expression.evaluate(explicit.values) != BigInt.from(signal.width)) {
+          throw LeanSynthesisException('Declared width ${expression.lean} '
+              'does not match ${signal.name} (${signal.width}).');
+        }
+        if (_concrete.contains(r) && int.tryParse(expression.lean) == null) {
+          throw LeanSynthesisException('A width-dependent use of '
+              '${signal.name} does not support ${expression.lean}.');
+        }
+        visiting.remove(r);
+        return _resolved[r] = expression;
+      }
+
+      [..._declared.keys, ..._recipes.keys].forEach(resolve);
+    }
     for (final input in inputs) {
       _withInput.add(root(input));
     }
@@ -574,6 +808,18 @@ class _LeanModuleBuilder {
   final Map<Logic, String> _widthParamOfRoot = Map.identity();
 
   final _scope = _Scope();
+  final _regionConstraints = <LeanParameterPredicate>[];
+  final _namedChildArguments = <Module, String>{};
+  final Map<Logic, LeanWidthExpr> _childPortWidths = Map.identity();
+  final _usedSlices = <BusSubset>{};
+  final _usedReplications = <ReplicationOp>{};
+  final _usedArrays = <LogicStructure>{};
+  final _usedArrayIndices = <Logic>{};
+  final _usedArrayTransposes = <LogicStructure>{};
+  final _usedArrayPermutations = <LogicStructure>{};
+  final _usedArrayRegisterBanks = <LogicStructure>{};
+  final _usedCaseZPatterns = <Const>{};
+  final Map<Logic, String> _triggerHistory = Map.identity();
   final _lets = <_Let>[];
 
   /// The input ports that each input-dependent name is computed from.
@@ -598,6 +844,8 @@ class _LeanModuleBuilder {
   final _stateElementOf = <String, Object>{};
   final _cycleEmitted = <Module>{};
   final _imports = <String>{};
+  late String _validName;
+  bool requiresValidity = false;
 
   /// What is put in place of each submodule that is replaced.
   final Map<Module, LeanStandIn> standIns;
@@ -622,10 +870,11 @@ class _LeanModuleBuilder {
       String Function(Module) typeOf, String selfName, LeanSynthesizer synth,
       {Map<Module, LeanStandIn> standIns = const {}}) {
     _WidthClasses? classes;
-    if (synth.genericWidths) {
+    final declaration = synth.parameterization?.call(module);
+    if (synth.genericWidths || declaration != null) {
       // A first pass discovers how every signal is used; its output is
       // discarded and the definition is rebuilt with the settled classes.
-      classes = _WidthClasses();
+      classes = _WidthClasses(declaration);
       _LeanModuleBuilder(module, typeOf, selfName, synth, classes,
               standIns: standIns)
           ._build();
@@ -648,7 +897,33 @@ class _LeanModuleBuilder {
     if (c == null) {
       return;
     }
-    if (a is LogicStructure || b is LogicStructure) {
+    if (c.declaration != null) {
+      _propagateArrayDimensions(a, b);
+      if (a is TypedLogicArray<Logic, Object?> &&
+          b is TypedLogicArray<Logic, Object?>) {
+        final ad = c.arrayDimensions[a];
+        final bd = c.arrayDimensions[b];
+        if (ad != null) {
+          c.declareDimensions(b, ad);
+        }
+        if (bd != null) {
+          c.declareDimensions(a, bd);
+        }
+        if (ad != null || bd != null) {
+          final al = a.leafElements;
+          final bl = b.leafElements;
+          if (al.length != bl.length) {
+            throw LeanSynthesisException(
+                'Symbolic arrays must have matching element layouts.');
+          }
+          for (var index = 0; index < al.length; index++) {
+            c.unify(al[index], bl[index]);
+          }
+        }
+      }
+      _layout(a);
+      _layout(b);
+    } else if (a is LogicStructure || b is LogicStructure) {
       c
         ..concretize(a)
         ..concretize(b);
@@ -656,14 +931,147 @@ class _LeanModuleBuilder {
     c.unify(a, b);
   }
 
+  void _propagateArrayDimensions(Logic a, Logic b) {
+    if (a is! LogicStructure || b is! LogicStructure) {
+      return;
+    }
+    if (a is TypedLogicArray<Logic, Object?> &&
+        b is TypedLogicArray<Logic, Object?>) {
+      final ad = classes!.arrayDimensions[a];
+      final bd = classes!.arrayDimensions[b];
+      if (ad != null) {
+        classes!.declareDimensions(b, ad);
+      }
+      if (bd != null) {
+        classes!.declareDimensions(a, bd);
+      }
+      if (a.arrayElements.length == b.arrayElements.length) {
+        for (var i = 0; i < a.arrayElements.length; i++) {
+          _propagateArrayDimensions(a.arrayElements[i], b.arrayElements[i]);
+        }
+      }
+    } else if (a.elements.length == b.elements.length) {
+      for (var i = 0; i < a.elements.length; i++) {
+        _propagateArrayDimensions(a.elements[i], b.elements[i]);
+      }
+    }
+  }
+
   void _concretize(Logic logic) => classes?.concretize(logic);
 
+  void _layout(Logic logic) {
+    if (logic is! LogicStructure) {
+      return;
+    }
+    if (logic.elements.isEmpty) {
+      throw LeanSynthesisException('Zero-width structure ${logic.name}.');
+    }
+    if (classes?.declaration == null) {
+      _concretize(logic);
+      logic.elements.forEach(_concretize);
+      return;
+    }
+    final dimensions = classes!.arrayDimensions[logic];
+    if (dimensions != null) {
+      _usedArrays.add(logic);
+      if (logic is! TypedLogicArray<Logic, Object?> ||
+          dimensions.length != logic.dimensions.length) {
+        throw LeanSynthesisException(
+            'Symbolic array dimensions require a matching array rank '
+            'for ${logic.name}.');
+      }
+      for (final (index, dimension) in dimensions.indexed) {
+        if (dimension.evaluate(classes!.declaration!.values) !=
+            BigInt.from(logic.dimensions[index])) {
+          throw LeanSynthesisException(
+              'Symbolic array dimension $index does not match ${logic.name}.');
+        }
+        _regionConstraints.add(const LeanWidthExpr.constant(0).lt(dimension));
+      }
+      final elements = logic.arrayElements;
+      final fields = <List<Logic>>[
+        for (final element in elements) ...[
+          if (element is LogicStructure) element.leafElements else [element]
+        ]
+      ];
+      elements.forEach(_layout);
+      final fieldCount = fields.first.length;
+      classes!.derive(logic, [...elements, ...fields.expand((e) => e)],
+          (widths) {
+        final elementWidth = widths.first;
+        if (widths
+            .take(elements.length)
+            .any((width) => width.equalityKey != elementWidth.equalityKey)) {
+          throw LeanSynthesisException(
+              'Nonuniform symbolic element layout for ${logic.name}.');
+        }
+        final fieldWidths = widths.skip(elements.length).toList();
+        for (var index = fieldCount; index < fieldWidths.length; index++) {
+          if (fieldWidths[index].equalityKey !=
+              fieldWidths[index % fieldCount].equalityKey) {
+            throw LeanSynthesisException(
+                'Nonuniform symbolic element layout for ${logic.name}.');
+          }
+        }
+        return dimensions.reversed
+            .fold(elementWidth, (width, dimension) => dimension * width);
+      });
+      return;
+    }
+    logic.elements.forEach(_layout);
+    classes!.derive(logic, logic.elements.reversed.toList(),
+        (widths) => widths.reduce((a, b) => a + b));
+  }
+
+  static Iterable<Logic> _layoutSignals(Logic logic) sync* {
+    yield logic;
+    if (logic is LogicStructure) {
+      for (final element in logic.elements) {
+        yield* _layoutSignals(element);
+      }
+    }
+  }
+
   /// The width of [logic] as a Lean term: a parameter name or a numeral.
-  String _w(Logic logic) => widthParamOf(logic) ?? '${logic.width}';
+  String _w(Logic logic) => classes?.declaration != null && classes!.frozen
+      ? classes!.expressionOf(logic).lean
+      : widthParamOf(logic) ?? '${logic.width}';
+
+  static const _widthNormalization = 'Nat.add_assoc, Nat.add_comm, '
+      'Nat.add_left_comm, Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm, '
+      'Nat.mul_add, Nat.add_mul, Nat.zero_add, Nat.add_zero, '
+      'Nat.zero_mul, Nat.mul_zero, Nat.one_mul, Nat.mul_one, Nat.two_mul';
+
+  String _transport(String term, String width) {
+    _imports.add(LeanSynthesizer.preludeModule);
+    return '(${_x ? 'Rohd.LV' : 'BitVec'}.cast (m := $width) '
+        '(by $_widthProof) ($term))';
+  }
+
+  String get _widthProof {
+    final proof = classes?.declaration?.widthEqualityProof;
+    return proof == null
+        ? 'simp only [$_widthNormalization] <;> omega'
+        : 'have := $_validName; '
+            'simp only [$selfName.Valid] at this; $proof';
+  }
+
+  String get _validBinder => requiresValidity
+      ? ' ($_validName : $selfName.Valid ${widthParams.join(' ')})'
+      : '';
+
+  String get _validArgument => requiresValidity ? ' $_validName' : '';
+
+  LeanWidthExpr _widthExpr(Logic logic) =>
+      classes?.expressionOf(logic) ?? LeanWidthExpr.constant(logic.width);
 
   /// The symbolic width parameter of [logic], if it has one.
   String? widthParamOf(Logic logic) {
     final c = classes;
+    if (c?.declaration != null && c!.frozen) {
+      final expression = c.expressionOf(logic).lean;
+      return c.declaration!.values.containsKey(expression) ? expression : null;
+    }
     if (c == null || !c.isGeneric(logic)) {
       return null;
     }
@@ -702,6 +1110,17 @@ class _LeanModuleBuilder {
             'zero, or use a four-state model.');
       }
       return _known(BigInt.zero, width);
+    }
+    if (classes?.declaration != null && int.tryParse(width) == null) {
+      if (value == LogicValue.filled(value.width, LogicValue.x)) {
+        return '(Rohd.LV.allX $width)';
+      }
+      if (value == LogicValue.filled(value.width, LogicValue.z)) {
+        return '(Rohd.LV.mk (BitVec.allOnes $width) (BitVec.allOnes $width))';
+      }
+      throw LeanSynthesisException(
+          'Mixed X/Z constants require a concrete width; '
+          'no symbolic invalid-bit pattern was declared for $value.');
     }
     final (bits, unknown) = LeanSynthesizer.rails(value);
     return '(Rohd.LV.mk $bits#$width $unknown#$width)';
@@ -774,11 +1193,24 @@ class _LeanModuleBuilder {
     });
     for (final port in [...module.inputs.values, ...module.outputs.values]) {
       if (port is LogicStructure) {
-        _concretize(port);
+        _layout(port);
       }
     }
     final c = classes;
-    if (c != null && c.frozen) {
+    final declaration = c?.declaration;
+    if (declaration != null) {
+      for (final parameter in declaration.values.keys) {
+        if (!RegExp(r'^[A-Za-z][A-Za-z0-9_]*$').hasMatch(parameter) ||
+            _leanKeywords.contains(parameter) ||
+            _scope.unique(parameter) != parameter) {
+          throw LeanSynthesisException(
+              'Invalid or conflicting parameter name: $parameter.');
+        }
+        widthParams.add(parameter);
+      }
+      _regionConstraints.addAll(declaration.constraints);
+      requiresValidity = declaration.widthEqualityProof != null;
+    } else if (c != null && c.frozen) {
       for (final input in module.inputs.values) {
         if (c.isGeneric(input) &&
             !_widthParamOfRoot.containsKey(c.root(input))) {
@@ -788,6 +1220,7 @@ class _LeanModuleBuilder {
         }
       }
     }
+    _validName = _scope.unique('hvalid');
 
     final outputExprs = <String, String>{};
     for (final entry in module.outputs.entries) {
@@ -820,7 +1253,19 @@ class _LeanModuleBuilder {
       }
     }
 
-    if (c != null && c.frozen) {
+    if (declaration != null && c!.frozen) {
+      synth._signatures[module] = _WidthSignature.explicit(
+          declaration,
+          {
+            for (final port in [
+              ...module.inputs.values.expand(_layoutSignals),
+              ...module.outputs.values.expand(_layoutSignals)
+            ])
+              port: c.expressionOf(port)
+          },
+          _regionConstraints,
+          requiresValidity: requiresValidity);
+    } else if (c != null && c.frozen) {
       final parameterOf = Map<Logic, int>.identity();
       final representatives = <Logic>[];
       for (final port in [...module.inputs.values, ...module.outputs.values]) {
@@ -838,6 +1283,9 @@ class _LeanModuleBuilder {
     }
 
     const core = LeanSynthesizer.coreModule;
+    if (c?.equalities.isNotEmpty ?? false) {
+      _imports.add(LeanSynthesizer.preludeModule);
+    }
     final buf = StringBuffer()
       ..writeln('-- Generated by the ROHD LeanSynthesizer. Do not edit.')
       ..writeln('import ${_x ? LeanSynthesizer.fourStateModule : core}');
@@ -851,6 +1299,71 @@ class _LeanModuleBuilder {
       ..writeln()
       ..writeln('namespace ${synth.generatedNamespace}')
       ..writeln();
+
+    if (declaration != null) {
+      if (!_usedSlices.containsAll(declaration.slices.keys) ||
+          !_usedReplications.containsAll(declaration.replications.keys)) {
+        throw LeanSynthesisException(
+            'A declared slice or replication is not in this model.');
+      }
+      if (!_usedArrays.containsAll(declaration.arrayDimensions.keys)) {
+        throw LeanSynthesisException(
+            'A declared symbolic array is not in this model.');
+      }
+      if (!_usedArrayIndices.containsAll(declaration.arrayIndices.keys)) {
+        throw LeanSynthesisException(
+            'A declared symbolic array index is not in this model.');
+      }
+      if (!_usedArrayRegisterBanks
+          .containsAll(declaration.arrayRegisterBanks.keys)) {
+        throw LeanSynthesisException('Unused symbolic array register bank.');
+      }
+      if (!_usedArrayPermutations
+          .containsAll(declaration.arrayPermutations.keys)) {
+        throw LeanSynthesisException('Unused symbolic array permutation.');
+      }
+      if (!_usedArrayTransposes.containsAll(declaration.arrayTransposes.keys)) {
+        throw LeanSynthesisException(
+            'A declared symbolic array transpose is not in this model.');
+      }
+      if (!_usedCaseZPatterns.containsAll(declaration.caseZPatterns.keys)) {
+        throw LeanSynthesisException(
+            'A declared symbolic CaseZ pattern is not in this model.');
+      }
+      for (final port in [...module.inputs.values, ...module.outputs.values]) {
+        _regionConstraints.add(LeanWidthConstraint.less(
+            const LeanWidthExpr.constant(0), _widthExpr(port)));
+      }
+      for (final expression in c!._resolved.values) {
+        _regionConstraints
+          ..addAll(expression.requirements)
+          ..add(LeanWidthConstraint.less(
+              const LeanWidthExpr.constant(0), expression));
+      }
+      for (final constraint in _regionConstraints.toList()) {
+        _regionConstraints.addAll(constraint.requirements);
+      }
+      for (final constraint in _regionConstraints) {
+        if (!constraint.holds(declaration.values)) {
+          throw LeanSynthesisException(
+              'Configuration is outside the viable region: '
+              '${constraint.lean}.');
+        }
+      }
+      final constraints =
+          _regionConstraints.map((constraint) => constraint.lean).toSet();
+      buf
+        ..writeln('def $selfName.Valid$_structParams : Prop :=')
+        ..writeln('  ${constraints.isEmpty ? 'True' : constraints.join(' ∧ ')}')
+        ..writeln();
+      for (final equality in c.equalities) {
+        buf
+          ..writeln('example$_defParams$_validBinder : '
+              '${equality.left.lean} = ${equality.right.lean} := by')
+          ..writeln('  $_widthProof')
+          ..writeln();
+      }
+    }
 
     _writeStructure(buf, 'Out', [
       for (final e in module.outputs.entries)
@@ -866,7 +1379,10 @@ class _LeanModuleBuilder {
     final outLiteral = _structLiteral(outputExprs);
 
     if (!_isSequential) {
-      buf.writeln('def $selfName$_defParams$params : ${_type('Out')} :=');
+      buf
+        ..write(_depthFor(_lets.length))
+        ..writeln('def $selfName$_defParams$_validBinder$params'
+            ' : ${_type('Out')} :=');
       for (final l in _lets) {
         buf.writeln('  ${l.text}');
       }
@@ -874,7 +1390,13 @@ class _LeanModuleBuilder {
         ..writeln('  $outLiteral')
         ..writeln();
     } else {
-      final stateParam = '$_defParams (s : ${_type('State')})';
+      final stateParam = '$_defParams$_validBinder (s : ${_type('State')})';
+      final stepIn = requiresValidity
+          ? '($selfName.stepIn$_validArgument)'
+          : '$selfName.stepIn';
+      final runOutput = synth.eventDriven
+          ? '($selfName.cycleIn$_validArgument c.next i).out'
+          : 'c.out';
       _writeStructure(buf, 'State', _stateFields);
       _writeStructure(buf, 'In', [
         for (final input in module.inputs.values)
@@ -884,8 +1406,10 @@ class _LeanModuleBuilder {
         _Field('out', _type('Out')),
         _Field('next', _type('State')),
       ]);
-      buf.writeln('def $selfName.cycle$stateParam$params'
-          ' : ${_type('Cycle')} :=');
+      buf
+        ..write(_depthFor(_lets.length))
+        ..writeln('def $selfName.cycle$stateParam$params'
+            ' : ${_type('Cycle')} :=');
       for (final l in _lets) {
         buf.writeln('  ${l.text}');
       }
@@ -898,11 +1422,13 @@ class _LeanModuleBuilder {
           if (mooreOutputs.contains(e.key))
             _Field(_sanitize(e.key), _ty(_w(e.value)))
       ]);
+      final mooreLets = _lets.where((l) => !l.inputDependent).toList();
       buf
+        ..write(_depthFor(mooreLets.length))
         ..writeln('/-- Outputs that depend only on the state (Moore outputs);'
             ' agrees with `cycle` for any inputs. -/')
         ..writeln('def $selfName.moore$stateParam : ${_type('Moore')} :=');
-      for (final l in _lets.where((l) => !l.inputDependent)) {
+      for (final l in mooreLets) {
         buf.writeln('  ${l.text}');
       }
       buf
@@ -913,10 +1439,10 @@ class _LeanModuleBuilder {
             })}')
         ..writeln()
         ..writeln('def $selfName.out$stateParam$params : ${_type('Out')} :=')
-        ..writeln('  ($selfName.cycle s$paramNames).out')
+        ..writeln('  ($selfName.cycle$_validArgument s$paramNames).out')
         ..writeln()
         ..writeln('def $selfName.step$stateParam$params : ${_type('State')} :=')
-        ..writeln('  ($selfName.cycle s$paramNames).next')
+        ..writeln('  ($selfName.cycle$_validArgument s$paramNames).next')
         ..writeln()
         ..writeln('/-- An arbitrary (all-zero) starting state. -/')
         ..writeln('def $selfName.init$_defParams : ${_type('State')} :=')
@@ -926,12 +1452,12 @@ class _LeanModuleBuilder {
         ..writeln()
         ..writeln('def $selfName.cycleIn$stateParam'
             ' (i : ${_type('In')}) : ${_type('Cycle')} :=')
-        ..writeln('  $selfName.cycle s'
+        ..writeln('  $selfName.cycle$_validArgument s'
             '${module.inputs.values.map((x) => ' i.${_inputNames[x]}').join()}')
         ..writeln()
         ..writeln('def $selfName.stepIn$stateParam'
             ' (i : ${_type('In')}) : ${_type('State')} :=')
-        ..writeln('  ($selfName.cycleIn s i).next')
+        ..writeln('  ($selfName.cycleIn$_validArgument s i).next')
         ..writeln()
         ..writeln('/-- Outputs produced in each cycle while consuming the'
             ' inputs, starting from `s`. -/')
@@ -939,20 +1465,38 @@ class _LeanModuleBuilder {
             ' List ${_type('In')} → List ${_type('Out')}')
         ..writeln('  | [] => []')
         ..writeln('  | i :: rest =>')
-        ..writeln('    let c := $selfName.cycleIn s i')
-        ..writeln('    c.out :: $selfName.run c.next rest')
+        ..writeln('    let c := $selfName.cycleIn$_validArgument s i')
+        ..writeln('    $runOutput :: $selfName.run$_validArgument c.next rest')
         ..writeln()
         ..writeln('/-- The state reached after consuming the inputs from'
             ' `s`. -/')
         ..writeln('def $selfName.runState$stateParam'
             ' (inputs : List ${_type('In')}) : ${_type('State')} :=')
-        ..writeln('  inputs.foldl $selfName.stepIn s')
+        ..writeln('  inputs.foldl $stepIn s')
         ..writeln();
     }
 
     buf.writeln('end ${synth.generatedNamespace}');
     return buf.toString();
   }
+
+  /// The most `let` bindings of a definition written under the recursion
+  /// depth of its file.
+  ///
+  /// Lean goes one level deeper for each binding: under the file's
+  /// `maxRecDepth 4096` a definition of 4,068 bindings elaborates and one
+  /// of 4,095 does not. What then uses the definition is elaborated against
+  /// a name that is not defined, which takes memory without limit.
+  static const _letsWithinFileDepth = 4000;
+
+  /// The command, if one is needed, that lets Lean elaborate a definition
+  /// of [lets] `let` bindings, to be written before it and its comment.
+  ///
+  /// A definition within the depth of its file is written as it always
+  /// was, so that a check of it that is recorded still stands.
+  static String _depthFor(int lets) => lets <= _letsWithinFileDepth
+      ? ''
+      : 'set_option maxRecDepth ${4096 + 2 * lets} in\n';
 
   void _writeStructure(StringBuffer buf, String suffix, List<_Field> fields) {
     // Lean generates extensionality lemmas and decidable equality in time
@@ -1032,7 +1576,15 @@ class _LeanModuleBuilder {
       throw LeanSynthesisException('Combinational loop through ${logic.name}'
           ' in ${module.definitionName}.');
     }
-    final result = _bind(logic.name, _compute(logic));
+    final term = _compute(logic);
+    final result = _bind(
+        logic.name,
+        classes?.declaration != null &&
+                classes!.frozen &&
+                classes!.needsTransport(logic) &&
+                !_inputNames.containsKey(logic)
+            ? _transport(term, _w(logic))
+            : term);
     _inProgress.remove(logic);
     _exprOf[logic] = result;
     return result;
@@ -1051,6 +1603,30 @@ class _LeanModuleBuilder {
     final inputName = _inputNames[logic];
     if (inputName != null) {
       return inputName;
+    }
+    final bank = classes?.declaration?.arrayRegisterBanks[logic];
+    if (bank != null && logic is LogicStructure) {
+      return _arrayRegisterBank(logic, bank);
+    }
+    final permutation = classes?.declaration?.arrayPermutations[logic];
+    if (permutation != null && logic is LogicStructure) {
+      return _arrayPermutation(logic, permutation);
+    }
+    final transposeSource = classes?.declaration?.arrayTransposes[logic];
+    if (transposeSource != null && logic is LogicStructure) {
+      return _arrayTranspose(logic, transposeSource);
+    }
+    if (module is ArrayIndex &&
+        identical(logic, (module as ArrayIndex).selected)) {
+      return _primitive(module, logic);
+    }
+    if (module is ArrayMap && identical(logic, (module as ArrayMap).mapped)) {
+      return _primitive(module, logic);
+    }
+    if (module is FlipFlop &&
+        identical(logic, (module as FlipFlop).q) &&
+        (classes?.arrayDimensions.containsKey(logic) ?? false)) {
+      return _flopState(module as FlipFlop);
     }
     final fromPort = _sliceOfInputPort(logic);
     if (fromPort != null) {
@@ -1072,8 +1648,13 @@ class _LeanModuleBuilder {
       return _expr(src);
     }
     if (logic is LogicStructure) {
-      _concretize(logic);
-      logic.elements.forEach(_concretize);
+      final wholeSource = _wholeStructureSource(logic);
+      if (wholeSource != null) {
+        _unify(logic, wholeSource);
+        return _expr(wholeSource);
+      }
+      _rejectArrayUnrolling(logic);
+      _layout(logic);
       return _concat(logic.elements.map(_expr).toList().reversed);
     }
     throw LeanSynthesisException(
@@ -1083,28 +1664,90 @@ class _LeanModuleBuilder {
   /// If [logic] lies within an input port structure of this module, the
   /// slice of that port it occupies; otherwise `null`.
   String? _sliceOfInputPort(Logic logic) {
-    var offset = 0;
-    var child = logic;
     var ancestor = logic.parentStructure;
     while (ancestor != null) {
-      offset += _offsetWithin(ancestor, child);
       if (_inputNames.containsKey(ancestor)) {
-        _concretize(logic);
-        return _extract(_expr(ancestor), offset, logic.width);
+        final offset = _offsetFromAncestor(ancestor, logic);
+        if (classes?.declaration == null) {
+          _concretize(logic);
+        }
+        return _extractField(_expr(ancestor), offset, logic);
       }
-      child = ancestor;
       ancestor = ancestor.parentStructure;
     }
     return null;
   }
 
-  static int _offsetWithin(LogicStructure parent, Logic child) {
-    var offset = 0;
+  LeanWidthExpr _offsetFromAncestor(LogicStructure ancestor, Logic logic) {
+    if (identical(ancestor, logic)) {
+      return const LeanWidthExpr.constant(0);
+    }
+    final dimensions = classes?.arrayDimensions[ancestor];
+    if (dimensions != null && ancestor is TypedLogicArray<Logic, Object?>) {
+      var element = logic;
+      final elements = ancestor.arrayElements;
+      while (!elements.any((e) => identical(e, element))) {
+        final parent = element.parentStructure;
+        if (parent == null || identical(element, ancestor)) {
+          throw LeanSynthesisException(
+              '${logic.name} is not an array element of ${ancestor.name}.');
+        }
+        element = parent;
+      }
+      final indices = classes!.declaration!.arrayIndices[element];
+      if (indices == null) {
+        _rejectArrayUnrolling(ancestor);
+        throw LeanSynthesisException(
+            'Missing symbolic array index for ${element.name}.');
+      }
+      if (indices.length != dimensions.length) {
+        throw LeanSynthesisException(
+            'Symbolic array index rank does not match ${ancestor.name}.');
+      }
+      var position = elements.indexOf(element);
+      var offset = const LeanWidthExpr.constant(0);
+      var stride = _widthExpr(element);
+      for (var axis = dimensions.length - 1; axis >= 0; axis--) {
+        final size = ancestor.dimensions[axis];
+        if (indices[axis].evaluate(classes!.declaration!.values) !=
+            BigInt.from(position % size)) {
+          throw LeanSynthesisException(
+              'Symbolic array index $axis does not match ${element.name}.');
+        }
+        _regionConstraints.add(indices[axis].lt(dimensions[axis]));
+        position ~/= size;
+        offset = indices[axis] * stride + offset;
+        stride = dimensions[axis] * stride;
+      }
+      _usedArrayIndices.add(element);
+      return offset +
+          (identical(element, logic)
+              ? const LeanWidthExpr.constant(0)
+              : _offsetFromAncestor(element as LogicStructure, logic));
+    }
+    var child = logic;
+    while (!identical(child.parentStructure, ancestor)) {
+      final parent = child.parentStructure;
+      if (parent == null) {
+        throw LeanSynthesisException(
+            '${logic.name} is not inside ${ancestor.name}.');
+      }
+      child = parent;
+    }
+    return _offsetWithin(ancestor, child) +
+        (identical(child, logic)
+            ? const LeanWidthExpr.constant(0)
+            : _offsetFromAncestor(child as LogicStructure, logic));
+  }
+
+  LeanWidthExpr _offsetWithin(LogicStructure parent, Logic child) {
+    _rejectArrayUnrolling(parent);
+    var offset = const LeanWidthExpr.constant(0);
     for (final element in parent.elements) {
       if (identical(element, child)) {
         return offset;
       }
-      offset += element.width;
+      offset = offset + _widthExpr(element);
     }
     throw LeanSynthesisException(
         '${child.name} is not an element of ${parent.name}.');
@@ -1112,19 +1755,86 @@ class _LeanModuleBuilder {
 
   /// The term for the value driven into a submodule input [port].
   String _arg(Logic port) {
+    final ownInput = _inputNames[port];
+    if (ownInput != null) {
+      return ownInput;
+    }
     final src = port.srcConnection;
     if (src != null) {
+      // Resolve child array signatures before deriving their consumer layout.
+      final arraySource = port is TypedLogicArray<Logic, Object?> &&
+              classes?.declaration != null
+          ? _expr(src)
+          : null;
       _unify(port, src);
-      return _expr(src);
+      final term = arraySource ?? _expr(src);
+      final width = _childPortWidths[port];
+      return width == null || width.lean == _w(src)
+          ? term
+          : _transport(term, width.lean);
     }
     if (port is LogicStructure) {
-      _concretize(port);
-      port.elements.forEach(_concretize);
+      final wholeSource = _wholeStructureSource(port);
+      if (wholeSource != null) {
+        final source = _expr(wholeSource);
+        _unify(port, wholeSource);
+        final width = _childPortWidths[port];
+        return width == null || width.lean == _w(wholeSource)
+            ? source
+            : _transport(source, width.lean);
+      }
+      _rejectArrayUnrolling(port);
+      _layout(port);
+      final term = _concat(port.elements.map(_arg).toList().reversed);
       return _bind(
-          port.name, _concat(port.elements.map(_arg).toList().reversed));
+          port.name,
+          classes?.declaration != null &&
+                  classes!.frozen &&
+                  classes!.needsTransport(port)
+              ? _transport(term, _w(port))
+              : term);
     }
     throw LeanSynthesisException('Input ${port.name} of'
         ' ${port.parentModule?.definitionName} is undriven.');
+  }
+
+  /// Recognize a complete, order-preserving structural wire, not a prefix or
+  /// a seed-sized permutation. Scalar aliases are checked by identity.
+  LogicStructure? _wholeStructureSource(LogicStructure target) {
+    if (target is! TypedLogicArray<Logic, Object?> ||
+        (classes?.arrayDimensions.isEmpty ?? true)) {
+      return null;
+    }
+    final leaves = target.leafElements;
+    if (leaves.isEmpty) {
+      return null;
+    }
+    var candidate = leaves.first.srcConnection?.parentStructure;
+    while (candidate != null) {
+      final sourceLeaves = candidate.leafElements;
+      final sameBoundary = candidate is TypedLogicArray<Logic, Object?> &&
+          target.dimensions.length == candidate.dimensions.length &&
+          (target.arrayElements.first is TypedLogicArray<Logic, Object?>) ==
+              (candidate.arrayElements.first
+                  is TypedLogicArray<Logic, Object?>);
+      if (sameBoundary &&
+          sourceLeaves.length == leaves.length &&
+          Iterable<int>.generate(leaves.length).every(
+              (i) => identical(leaves[i].srcConnection, sourceLeaves[i]))) {
+        return candidate;
+      }
+      candidate = candidate.parentStructure;
+    }
+    return null;
+  }
+
+  void _rejectArrayUnrolling(LogicStructure array) {
+    if (classes?.arrayDimensions.containsKey(array) ?? false) {
+      throw LeanSynthesisException(
+          'Element access or rewiring of symbolic array ${array.name} '
+          'would unroll its seed shape; use whole-array operations or '
+          'declare arrayIndices for element reads.');
+    }
   }
 
   String _concat(Iterable<String> msbFirst) {
@@ -1140,9 +1850,319 @@ class _LeanModuleBuilder {
     return parts.join(' ++ ');
   }
 
+  String _arrayTranspose(LogicStructure target, LogicStructure source) {
+    final dimensions = classes!.arrayDimensions[source];
+    final targetDimensions = classes!.arrayDimensions[target];
+    if (source is! TypedLogicArray<Logic, Object?> ||
+        target is! TypedLogicArray<Logic, Object?> ||
+        source.dimensions.length != 2 ||
+        target.dimensions.length != 2 ||
+        dimensions == null ||
+        targetDimensions == null ||
+        dimensions.length != 2 ||
+        targetDimensions.length != 2) {
+      throw LeanSynthesisException(
+          'Symbolic transpose requires rank-two arrays '
+          'with annotated dimensions.');
+    }
+    if (targetDimensions[0].equalityKey != dimensions[1].equalityKey ||
+        targetDimensions[1].equalityKey != dimensions[0].equalityKey ||
+        target.dimensions[0] != source.dimensions[1] ||
+        target.dimensions[1] != source.dimensions[0]) {
+      throw LeanSynthesisException(
+          'Symbolic transpose requires swapped dimensions, not seed equality.');
+    }
+    final rows = source.dimensions[0];
+    final cols = source.dimensions[1];
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        final from = source.arrayElements[r * cols + c];
+        final to = target.arrayElements[c * rows + r];
+        final sources = from is LogicStructure ? from.leafElements : [from];
+        final targets = to is LogicStructure ? to.leafElements : [to];
+        if (sources.length != targets.length) {
+          throw LeanSynthesisException(
+              'Symbolic transpose element layout mismatch.');
+        }
+        for (var field = 0; field < sources.length; field++) {
+          var current = targets[field];
+          final seen = Set<Logic>.identity();
+          while (!identical(current, sources[field]) && seen.add(current)) {
+            final next = current.srcConnection;
+            if (next == null) {
+              break;
+            }
+            current = next;
+          }
+          if (!identical(current, sources[field])) {
+            throw LeanSynthesisException(
+                'Symbolic transpose has incorrect element wiring.');
+          }
+          _unify(targets[field], sources[field]);
+        }
+      }
+    }
+    _usedArrayTransposes.add(target);
+    _layout(source);
+    _layout(target);
+    final packed = _expr(source);
+    final width = _w(source.arrayElements.first);
+    _imports.add('Rohd.Spec.ArrayTranspose');
+    final input = _transport(
+        packed, '(${dimensions[0].lean} * (${dimensions[1].lean} * $width))');
+    return _transport(
+        'Rohd.Spec.transposeFields${_x ? 'Four' : ''} '
+        '(w := $width) ${dimensions[0].lean} ${dimensions[1].lean} ($input)',
+        _w(target));
+  }
+
+  String _arrayPermutation(
+      LogicStructure target, LeanArrayPermutation permutation) {
+    final source = permutation.source;
+    final declaration = classes!.declaration!;
+    final dimensions = classes!.arrayDimensions[source];
+    final targetDimensions = classes!.arrayDimensions[target];
+    if (declaration.values.containsKey('index') ||
+        declaration.arrayTransposes.containsKey(target) ||
+        source is! TypedLogicArray<Logic, Object?> ||
+        target is! TypedLogicArray<Logic, Object?> ||
+        identical(source, target) ||
+        dimensions == null ||
+        targetDimensions == null) {
+      throw LeanSynthesisException(
+          'Array permutations require distinct annotated arrays, no '
+          'conflicting transpose and no module parameter named index.');
+    }
+    final count = _arrayCardinality(dimensions);
+    final targetCount = _arrayCardinality(targetDimensions);
+    if (count.equalityKey != targetCount.equalityKey ||
+        source.arrayElements.length != target.arrayElements.length) {
+      throw LeanSynthesisException(
+          'Array permutation cardinalities must agree symbolically.');
+    }
+    final size = source.arrayElements.length;
+    for (var index = 0; index < size; index++) {
+      final values = {...declaration.values, 'index': index};
+      final from = permutation.forward.evaluate(values);
+      final back = permutation.backward.evaluate(values);
+      if (from < BigInt.zero ||
+          from >= BigInt.from(size) ||
+          back < BigInt.zero ||
+          back >= BigInt.from(size) ||
+          permutation.backward.evaluate({...values, 'index': from.toInt()}) !=
+              BigInt.from(index) ||
+          permutation.forward.evaluate({...values, 'index': back.toInt()}) !=
+              BigInt.from(index)) {
+        throw LeanSynthesisException(
+            'Configured array permutation is not a bounded bijection.');
+      }
+      final sources = _leaves(source.arrayElements[from.toInt()]).toList();
+      final targets = _leaves(target.arrayElements[index]).toList();
+      if (sources.length != targets.length) {
+        throw LeanSynthesisException(
+            'Array permutation element layout mismatch.');
+      }
+      for (var field = 0; field < sources.length; field++) {
+        if (!_isWireFrom(targets[field], sources[field])) {
+          throw LeanSynthesisException(
+              'Array permutation has incorrect element wiring.');
+        }
+        _unify(targets[field], sources[field]);
+      }
+    }
+    _usedArrayPermutations.add(target);
+    _layout(source);
+    _layout(target);
+    final width = _w(source.arrayElements.first);
+    if (_widthExpr(source.arrayElements.first).equalityKey !=
+        _widthExpr(target.arrayElements.first).equalityKey) {
+      throw LeanSynthesisException(
+          'Array permutation element widths must agree symbolically.');
+    }
+    _imports.add('Rohd.Spec.ArrayPermutation');
+    final term = 'Rohd.Spec.ArrayPermutation.ofNat ${count.lean}'
+        ' (fun index => ${permutation.forward.lean})'
+        ' (fun index => ${permutation.backward.lean})'
+        ' (by ${permutation.proof})';
+    final input = _transport(_expr(source), '(${count.lean} * $width)');
+    return _transport(
+        'Rohd.Spec.permuteFields${_x ? 'Four' : ''}'
+        ' (w := $width) ($term) ($input)',
+        _w(target));
+  }
+
+  static LeanWidthExpr _arrayCardinality(List<LeanWidthExpr> dimensions) =>
+      dimensions.isEmpty
+          ? const LeanWidthExpr.constant(1)
+          : dimensions.reduce((a, b) => a * b);
+
+  static bool _isWireFrom(Logic target, Logic source) {
+    var current = target;
+    final seen = Set<Logic>.identity();
+    while (seen.add(current)) {
+      if (identical(current, source)) {
+        return true;
+      }
+      final next = current.srcConnection;
+      if (next == null) {
+        return false;
+      }
+      current = next;
+    }
+    return false;
+  }
+
+  static bool _isStructureWireFrom(Logic target, Logic source) {
+    final targets = _leaves(target).toList();
+    final sources = _leaves(source).toList();
+    return targets.length == sources.length &&
+        targets.indexed
+            .every((entry) => _isWireFrom(entry.$2, sources[entry.$1]));
+  }
+
+  String _arrayRegisterBank(LogicStructure target, LeanArrayRegisterBank bank) {
+    final declaration = classes!.declaration!;
+    if (!_x ||
+        !synth.eventDriven ||
+        !module.outputs.values.contains(target) ||
+        declaration.arrayPermutations.containsKey(target) ||
+        declaration.arrayTransposes.containsKey(target)) {
+      throw LeanSynthesisException(
+          'Array register banks require an unambiguous output annotation '
+          'and fourState: true, eventDriven: true.');
+    }
+    if (!module.inputs.values.contains(bank.clocks) ||
+        !module.inputs.values.contains(bank.resets)) {
+      throw LeanSynthesisException(
+          'Array register banks require direct clock/reset input arrays.');
+    }
+    final arrays = [
+      target,
+      bank.data,
+      bank.resetValues,
+      bank.clocks,
+      bank.enables,
+      bank.resets
+    ];
+    if (arrays.any((array) =>
+        array is! TypedLogicArray<Logic, Object?> ||
+        classes!.arrayDimensions[array] == null)) {
+      throw LeanSynthesisException(
+          'Array register banks require annotated payload/control arrays.');
+    }
+    final typed = arrays.cast<TypedLogicArray<Logic, Object?>>();
+    final data = typed[1];
+    final resetValues = typed[2];
+    final clocks = typed[3];
+    final enables = typed[4];
+    final resets = typed[5];
+    LeanWidthExpr cardinality(LogicStructure array) =>
+        _arrayCardinality(classes!.arrayDimensions[array]!);
+    final count = cardinality(data);
+    if (typed.any((array) =>
+            array.arrayElements.length != data.arrayElements.length ||
+            cardinality(array).equalityKey != count.equalityKey) ||
+        typed.skip(3).any((array) => array.elementWidth != 1)) {
+      throw LeanSynthesisException(
+          'Array register bank controls must have one bit per payload '
+          'and symbolically matching cardinalities.');
+    }
+    final registers = module.subModules.whereType<FlipFlop>().toList();
+    final used = Set<FlipFlop>.identity();
+    for (final (index, output) in typed[0].arrayElements.indexed) {
+      final matches = registers
+          .where((register) => _isStructureWireFrom(output, register.q))
+          .toList();
+      if (matches.length != 1 || !used.add(matches.single)) {
+        throw LeanSynthesisException(
+            'Each array bank element requires its own direct child flop.');
+      }
+      final register = matches.single;
+      final reset = _namedInput(register, 'reset');
+      var resetMatches =
+          reset != null && _isWireFrom(reset, resets.arrayElements[index]);
+      if (bank.activeLow && reset != null) {
+        var source = reset;
+        final seen = Set<Logic>.identity();
+        while (source.srcConnection != null && seen.add(source)) {
+          source = source.srcConnection!;
+        }
+        final owner = source.parentModule;
+        resetMatches = owner is NotGate &&
+            identical(source, owner.out) &&
+            _isWireFrom(
+                owner.inputs.values.single, resets.arrayElements[index]);
+      }
+      final enable = _namedInput(register, 'en');
+      final resetValue = _namedInput(register, 'resetValue');
+      if (register.asyncReset != bank.asyncReset ||
+          !resetMatches ||
+          enable == null ||
+          resetValue == null ||
+          !_isWireFrom(
+              _requiredInput(register, 'clk'), clocks.arrayElements[index]) ||
+          !_isWireFrom(enable, enables.arrayElements[index]) ||
+          !_isStructureWireFrom(
+              _requiredInput(register, 'd'), data.arrayElements[index]) ||
+          !_isStructureWireFrom(resetValue, resetValues.arrayElements[index])) {
+        throw LeanSynthesisException(
+            'Array register bank clock/reset/enable/payload wiring mismatch.');
+      }
+    }
+    _unify(target, data);
+    _unify(target, resetValues);
+    arrays.forEach(_layout);
+    if (typed.skip(3).any((array) =>
+        _widthExpr(array.arrayElements.first).equalityKey !=
+        const LeanWidthExpr.constant(1).equalityKey)) {
+      throw LeanSynthesisException(
+          'Array register bank controls must remain symbolically one-bit.');
+    }
+    _usedArrayRegisterBanks.add(target);
+    _imports.add('Rohd.Spec.ArrayEventBank');
+    final width = _w(data.arrayElements.first);
+    final packedWidth = '(${count.lean} * $width)';
+    final state = _scope.unique('bank_${target.name}');
+    final previousClocks = _scope.unique('previous_${target.name}_clocks');
+    final previousResets = _scope.unique('previous_${target.name}_resets');
+    _stateFields.addAll([
+      _Field(state, _ty(_w(target)), initial: _initial(target)),
+      _Field(previousClocks, _ty(count.lean),
+          initial: _known(BigInt.zero, count.lean)),
+      _Field(previousResets, _ty(count.lean),
+          initial: _known(BigInt.zero, count.lean))
+    ]);
+    _stateElementOf.addAll({
+      state: target,
+      previousClocks: bank.clocks,
+      previousResets: bank.resets
+    });
+    final next = _bind(
+        'bankNext',
+        'Rohd.Spec.ArrayEventBank.next ${bank.asyncReset} ${bank.activeLow}'
+            ' (w := $width)'
+            ' ⟨s.$previousClocks, s.$previousResets,'
+            ' ${_transport('s.$state', packedWidth)}⟩'
+            ' ⟨${_transport(_expr(bank.clocks), count.lean)},'
+            ' ${_transport(_expr(bank.resets), count.lean)},'
+            ' ${_transport(_expr(bank.enables), count.lean)},'
+            ' ${_transport(_expr(bank.data), packedWidth)},'
+            ' ${_transport(_expr(bank.resetValues), packedWidth)}⟩');
+    _nextState[state] = _transport('$next.data', _w(target));
+    _nextState[previousClocks] = '$next.clocks';
+    _nextState[previousResets] = '$next.resets';
+    return 's.$state';
+  }
+
   String _extract(String atom, int offset, int width) => _x
       ? 'Rohd.LV.extract $offset $width $atom'
       : "BitVec.extractLsb' $offset $width $atom";
+
+  String _extractField(String atom, LeanWidthExpr offset, Logic field) =>
+      classes?.declaration != null
+          ? "${_x ? 'Rohd.LV.extract' : "BitVec.extractLsb'"} "
+              '${offset.lean} ${_w(field)} $atom'
+          : _extract(atom, offset.evaluate(const {}).toInt(), field.width);
 
   /// The literal for constant signal [logic]; a zero constant keeps the
   /// (possibly symbolic) width of whatever it drives.
@@ -1159,18 +2179,12 @@ class _LeanModuleBuilder {
     if (identical(port, out)) {
       return portExpr;
     }
-    var offset = 0;
-    var child = out;
-    var ancestor = out.parentStructure;
-    while (ancestor != null && !identical(ancestor, port)) {
-      offset += _offsetWithin(ancestor, child);
-      child = ancestor;
-      ancestor = ancestor.parentStructure;
+    final offset = _offsetFromAncestor(port as LogicStructure, out);
+    if (classes?.declaration == null) {
+      _concretize(port);
+      _concretize(out);
     }
-    offset += _offsetWithin(port as LogicStructure, child);
-    _concretize(port);
-    _concretize(out);
-    return _extract(portExpr, offset, out.width);
+    return _extractField(portExpr, offset, out);
   }
 
   static Logic _portContaining(Module sub, Logic leaf) {
@@ -1239,10 +2253,57 @@ class _LeanModuleBuilder {
   /// returns the explicit width arguments for references to its structures.
   String _applySignature(Module sub) {
     if (classes == null) {
+      if (synth.parameterization != null) {
+        _ensureAnalyzed(sub);
+        if (synth._signatures[sub]?.declaration != null) {
+          throw LeanSynthesisException(
+              'Declare the parent parameters of child ${sub.name}.');
+        }
+      }
       return '';
     }
     _ensureAnalyzed(sub);
-    final signature = synth._signatures[sub]!;
+    final signature = synth._signatures[sub];
+    if (signature == null) {
+      [...sub.inputs.values, ...sub.outputs.values].forEach(_concretize);
+      return '';
+    }
+    final childDeclaration = signature.declaration;
+    if (childDeclaration != null) {
+      final arguments = classes!.declaration?.children[sub];
+      if (arguments == null ||
+          arguments.length != childDeclaration.values.length ||
+          !arguments.keys.toSet().containsAll(childDeclaration.values.keys)) {
+        throw LeanSynthesisException(
+            'Declare every symbolic argument of child ${sub.name}.');
+      }
+      for (final parameter in childDeclaration.values.entries) {
+        if (arguments[parameter.key]!.evaluate(classes!.declaration!.values) !=
+            BigInt.from(parameter.value)) {
+          throw LeanSynthesisException(
+              'Incorrect child parameter ${sub.name}.${parameter.key}.');
+        }
+      }
+      for (final entry in signature.expressions.entries) {
+        final width = entry.value.substitute(arguments);
+        _childPortWidths[entry.key] = width;
+        classes!.declare(entry.key, width);
+      }
+      for (final entry in childDeclaration.arrayDimensions.entries) {
+        classes!.declareDimensions(entry.key,
+            entry.value.map((d) => d.substitute(arguments)).toList());
+      }
+      _regionConstraints
+          .addAll(signature.constraints.map((c) => c.substitute(arguments)));
+      requiresValidity |= signature.requiresValidity;
+      _namedChildArguments[sub] = [
+        for (final name in childDeclaration.values.keys)
+          ' ($name := ${arguments[name]!.lean})'
+      ].join();
+      return childDeclaration.values.keys
+          .map((name) => ' ${arguments[name]!.lean}')
+          .join();
+    }
     for (final port in [...sub.inputs.values, ...sub.outputs.values]) {
       final index = signature.parameterOf[port];
       if (index == null) {
@@ -1252,6 +2313,15 @@ class _LeanModuleBuilder {
       }
     }
     return signature.representatives.map((r) => ' ${_w(r)}').join();
+  }
+
+  String _childValidity(Module sub) {
+    if (!(synth._signatures[sub]?.requiresValidity ?? false)) {
+      return '';
+    }
+    final type = _typeOf(sub);
+    return ' (by have := $_validName; '
+        'simp only [$selfName.Valid, $type.Valid] at *; omega)';
   }
 
   String _instantiate(Module sub) {
@@ -1267,7 +2337,7 @@ class _LeanModuleBuilder {
         ? 'opened${_replaced++}'
         : _sanitize(sub.uniqueInstanceName));
     _instanceOf[sub] = name;
-    final typeArgs = standIns.containsKey(sub) ? '' : _applySignature(sub);
+    final typeArgs = _applySignature(sub);
     if (LeanSynthesizer.isSequential(_of(sub))) {
       _scope.unique('${name}_m');
       _ensureAnalyzed(_of(sub));
@@ -1277,13 +2347,18 @@ class _LeanModuleBuilder {
       _stateElementOf[name] = _of(sub);
       _stateFields
           .add(_Field(name, '$type.State$typeArgs', initial: '$type.init'));
-      _lets.add(
-          _Let('let ${name}_m := $type.moore s.$name', inputDependent: false));
+      _lets.add(_Let(
+          'let ${name}_m := $type.moore'
+          '${_namedChildArguments[sub] ?? ''}${_childValidity(sub)} s.$name',
+          inputDependent: false));
       _nextState[name] = '$name.next';
     } else {
       final args = _inputsOf(sub).values.map(_arg).map((a) => ' $a').join();
       final dependent = _dependsOnInputs(args);
-      _lets.add(_Let('let $name := $type$args', inputDependent: dependent));
+      _lets.add(_Let(
+          'let $name := $type${_namedChildArguments[sub] ?? ''}'
+          '${_childValidity(sub)}$args',
+          inputDependent: dependent));
       if (dependent) {
         _support[name] = _supportOf(args);
       }
@@ -1324,8 +2399,10 @@ class _LeanModuleBuilder {
     _cycleInProgress.remove(sub);
     _cycleEmitted.add(sub);
     final applied = args.values.map((a) => ' $a').join();
-    _lets.add(
-        _Let('let $name := $type.cycle s.$name$applied', inputDependent: true));
+    _lets.add(_Let(
+        'let $name := $type.cycle${_namedChildArguments[sub] ?? ''}'
+        '${_childValidity(sub)} s.$name$applied',
+        inputDependent: true));
     _support[name] = _supportOf(args.values.join(' '));
     _outputSupportOf(_of(sub)).forEach((output, inputs) {
       _fieldSupport['$name.out.${_sanitize(output)}'] =
@@ -1352,8 +2429,11 @@ class _LeanModuleBuilder {
           _known(BigInt.zero, _w(input.value))
     ];
     final applied = args.map((a) => ' $a').join();
-    return _bind('${name}_$portName',
-        '(${_typeOf(sub)}.cycle s.$name$applied).out.${_sanitize(portName)}');
+    final field = _sanitize(portName);
+    return _bind(
+        '${name}_$portName',
+        '(${_typeOf(sub)}.cycle${_namedChildArguments[sub] ?? ''}'
+            '${_childValidity(sub)} s.$name$applied).out.$field');
   }
 
   /// Whether an input of [sub] that its output [port] does not depend on is
@@ -1396,7 +2476,9 @@ class _LeanModuleBuilder {
         final asynchronous = owner is FlipFlop
             ? owner.asyncReset
             : (owner as Sequential).asyncReset;
-        return asynchronous && any(owner.inputs.values);
+        return asynchronous &&
+            !(synth.eventDriven && _x) &&
+            any(owner.inputs.values);
       }
       if (LeanSynthesizer.isInlinedPrimitive(owner) ||
           !LeanSynthesizer.isSequential(_of(owner))) {
@@ -1450,20 +2532,28 @@ class _LeanModuleBuilder {
     if (!flop.asyncReset || reset == null) {
       return 's.$name';
     }
-    // An asynchronous reset takes effect as soon as it is asserted, so the
-    // value seen during the cycle already reflects it.
-    if (_namedInput(flop, 'resetValue') != null) {
+    final resetValuePort = _namedInput(flop, 'resetValue');
+    final dynamicReset =
+        resetValuePort != null && !_isConstantDriven(resetValuePort);
+    if (dynamicReset && !synth.eventDriven) {
       throw LeanSynthesisException('Flip-flop ${flop.name} in '
-          '${module.definitionName} has an asynchronous reset to a '
-          'non-constant value, which is not supported.');
+          '${module.definitionName} has a non-constant asynchronous reset '
+          'value; use eventDriven: true to model its capture history.');
+    }
+    if (synth.eventDriven && (_x || dynamicReset)) {
+      return 's.$name';
     }
     return _bind(name,
         _select(_isTrue(_control(reset)), _flopResetValue(flop), 's.$name'));
   }
 
-  /// The constant reset value of [flop], which has a reset and no reset
-  /// value port.
+  /// The reset value of [flop], including a dynamically driven reset port.
   String _flopResetValue(FlipFlop flop) {
+    final port = _namedInput(flop, 'resetValue');
+    if (port != null) {
+      _unify(port, flop.q);
+      return _arg(port);
+    }
     final constant = flop.constantResetValue;
     return constant == null
         ? _known(BigInt.zero, _w(flop.q))
@@ -1508,18 +2598,64 @@ class _LeanModuleBuilder {
     }
     final reset = _namedInput(flop, 'reset');
     if (reset != null) {
-      final resetValuePort = _namedInput(flop, 'resetValue');
-      String resetValue;
-      if (resetValuePort != null) {
-        _unify(resetValuePort, flop.q);
-        resetValue = _arg(resetValuePort);
-      } else {
-        resetValue = _flopResetValue(flop);
-      }
       next = _bind('${flop.name}_rst',
-          _select(_isTrue(_control(reset)), resetValue, next));
+          _select(_isTrue(_control(reset)), _flopResetValue(flop), next));
+    }
+    if (synth.eventDriven) {
+      final clock = clk ??
+          (throw LeanSynthesisException(
+              'Flip-flop ${flop.name} has no clock.'));
+      final edges = [
+        _eventEdge(clock, isPosedge: true),
+        if (flop.asyncReset && reset != null)
+          _eventEdge(reset, isPosedge: true, isReset: true)
+      ].join(_x ? ' || ' : ' ∨ ');
+      next = _bind(flop.name, _select(edges, next, current));
     }
     return next;
+  }
+
+  String _eventEdge(Logic trigger,
+      {required bool isPosedge, bool isReset = false}) {
+    var input = trigger;
+    Logic? expression;
+    final seen = Set<Logic>.identity();
+    while (!_inputNames.containsKey(input)) {
+      final source = input.srcConnection;
+      if (seen.add(input)) {
+        if (source != null) {
+          input = source;
+          continue;
+        }
+        final owner = input.parentModule;
+        if (isReset && owner is NotGate && identical(input, owner.out)) {
+          expression ??= input;
+          input = owner.inputs.values.single;
+          continue;
+        }
+      }
+      throw LeanSynthesisException('Event trigger ${trigger.name} must '
+          'connect directly to an input of ${module.definitionName}'
+          '${isReset ? ', optionally through reset inversion' : ''}.');
+    }
+    _concretize(input);
+    final signal = expression ?? input;
+    final value = _expr(signal);
+    final previous = _triggerHistory.putIfAbsent(signal, () {
+      final name = _scope.unique('previous_${_inputNames[input]}'
+          '${expression == null ? '' : '_inverted'}');
+      _stateFields
+          .add(_Field(name, _ty('1'), initial: _known(BigInt.zero, '1')));
+      _stateElementOf[name] = signal;
+      _nextState[name] = value;
+      return name;
+    });
+    if (_x) {
+      return 'Rohd.LV.edge $isPosedge s.$previous $value';
+    }
+    final before = isPosedge ? 0 : 1;
+    final after = isPosedge ? 1 : 0;
+    return '(s.$previous = $before#1 ∧ $value = $after#1)';
   }
 
   // ---------------------------------------------------------------------------
@@ -1553,7 +2689,7 @@ class _LeanModuleBuilder {
   String _alwaysOutput(Module always, Logic port) {
     final portLeaves = _leaves(port);
     if (portLeaves.length > 1) {
-      _concretize(port);
+      _layout(port);
     }
     final leaves = <String>[];
     for (final portLeaf in portLeaves) {
@@ -1564,10 +2700,10 @@ class _LeanModuleBuilder {
         throw LeanSynthesisException(
             'Output ${port.name} of ${always.name} drives nothing.');
       }
-      if (portLeaves.length > 1) {
+      if (portLeaves.length > 1 && classes?.declaration == null) {
         _concretize(receiverLeaf);
       } else {
-        _unify(port, receiverLeaf);
+        _unify(portLeaf, receiverLeaf);
       }
       leaves.add(always is Sequential
           ? _sequentialState(always, receiverLeaf)
@@ -1603,7 +2739,9 @@ class _LeanModuleBuilder {
   /// use.
   String _sequentialState(Sequential always, Logic receiver) {
     if (!_seqStateName.containsKey(receiver)) {
-      if (always.triggerEdges.length > (always.asyncReset ? 2 : 1)) {
+      if (!synth.eventDriven &&
+          always.triggerEdges.length >
+              (always.asynchronousResetPortName != null ? 2 : 1)) {
         throw LeanSynthesisException(
             'Multiple clocks in ${always.name} are not supported.');
       }
@@ -1623,15 +2761,15 @@ class _LeanModuleBuilder {
       _pendingSequentials.add(always);
     }
     final state = 's.${_seqStateName[receiver]!}';
-    if (!always.asyncReset || always.triggerEdges.length < 2) {
+    if (always.asynchronousResetPortName == null) {
       return state;
     }
     return _asyncVisible[receiver] ??=
         _asynchronouslyReset(always, receiver, state);
   }
 
-  /// The value of [receiver] seen during a cycle, given its registered value
-  /// [state]: an asynchronous reset takes effect as soon as it is asserted.
+  /// The cycle-visible reset value, or unmasked [state] when event history
+  /// is required, after validating the asynchronous reset of [receiver].
   String _asynchronouslyReset(Sequential always, Logic receiver, String state) {
     // ROHD wraps the block as `If(reset, then: resets, orElse: contents)`.
     final wrapped =
@@ -1662,10 +2800,14 @@ class _LeanModuleBuilder {
     if (drivers.isEmpty) {
       return state;
     }
-    if (!drivers.every(_isConstantDriven)) {
+    final dynamicReset = !drivers.every(_isConstantDriven);
+    if (dynamicReset && !synth.eventDriven) {
       throw LeanSynthesisException('${receiver.name} in '
-          '${module.definitionName} has an asynchronous reset to a '
-          'non-constant value, which is not supported.');
+          '${module.definitionName} has a non-constant asynchronous reset '
+          'value; use eventDriven: true to model its capture history.');
+    }
+    if (synth.eventDriven && (_x || dynamicReset)) {
+      return state;
     }
     final resetValue = _slice(resetBranch.then, receiver, null)!;
     return _bind(receiver.name,
@@ -1702,10 +2844,26 @@ class _LeanModuleBuilder {
   /// Computes the next state of every receiver of [always]. Every driver and
   /// condition reads values from before the clock edge.
   void _execSequential(Sequential always) {
+    final edges = synth.eventDriven
+        ? always.triggerEdges.map((edge) {
+            final trigger = always.inputs[edge.portName] ??
+                (throw LeanSynthesisException(
+                    'Missing event trigger ${edge.portName}.'));
+            return _eventEdge(trigger,
+                isPosedge: edge.isPosedge,
+                isReset: edge.portName == always.asynchronousResetPortName);
+          }).join(_x ? ' || ' : ' ∨ ')
+        : '';
+    if (synth.eventDriven && edges.isEmpty) {
+      throw LeanSynthesisException(
+          'Sequential ${always.name} has no event triggers.');
+    }
     for (final r in _receiverLeaves(always)) {
       final current = 's.${_seqStateName[r]!}';
-      _nextState[_seqStateName[r]!] =
-          _slice(always.conditionals, r, current) ?? current;
+      final next = _slice(always.conditionals, r, current) ?? current;
+      _nextState[_seqStateName[r]!] = synth.eventDriven
+          ? _bind(r.name, _select(edges, next, current))
+          : next;
     }
   }
 
@@ -1734,16 +2892,21 @@ class _LeanModuleBuilder {
         _unify(receiver, c.driver);
         return _expr(c.driver);
       }
-      _concretize(receiver);
-      _concretize(c.driver);
-      var offset = 0;
+      if (classes?.declaration != null) {
+        _unify(receiver, c.driver);
+      } else {
+        _concretize(receiver);
+        _concretize(c.driver);
+      }
+      var offset = const LeanWidthExpr.constant(0);
       for (final leaf in receiver.leafElements) {
         if (identical(leaf, target)) {
-          _concretize(leaf);
-          return _bind(
-              leaf.name, _extract(_expr(c.driver), offset, leaf.width));
+          if (classes?.declaration == null) {
+            _concretize(leaf);
+          }
+          return _bind(leaf.name, _extractField(_expr(c.driver), offset, leaf));
         }
-        offset += leaf.width;
+        offset = offset + _widthExpr(leaf);
       }
       return current;
     }
@@ -1768,8 +2931,20 @@ class _LeanModuleBuilder {
       for (final item in c.items.reversed) {
         final thenValue = _slice(item.then, target, current);
         result = _choose(() {
-          _concretize(c.expression);
-          _concretize(item.value);
+          final pattern = c is CaseZ
+              ? classes?.declaration?.caseZPatterns[item.value]
+              : null;
+          if (pattern != null) {
+            classes!.declare(item.value, pattern.width);
+          }
+          if (_x &&
+              classes?.declaration != null &&
+              (c is! CaseZ || pattern != null)) {
+            _unify(c.expression, item.value);
+          } else {
+            _concretize(c.expression);
+            _concretize(item.value);
+          }
           final subject = _expr(c.expression);
           return c is CaseZ
               ? _caseZCondition(subject, item.value)
@@ -1805,6 +2980,21 @@ class _LeanModuleBuilder {
       throw LeanSynthesisException('CaseZ items must be constants.');
     }
     final v = value.value;
+    final pattern = classes?.declaration?.caseZPatterns[value];
+    if (pattern != null) {
+      if (!_x) {
+        throw LeanSynthesisException(
+            'Symbolic CaseZ patterns require fourState: true.');
+      }
+      if (!pattern.matches(v, classes!.declaration!.values)) {
+        throw LeanSynthesisException(
+            'Symbolic CaseZ pattern does not match the width and rails '
+            'of ${value.name}.');
+      }
+      _usedCaseZPatterns.add(value);
+      _regionConstraints.addAll(pattern.width.requirements);
+      return 'Rohd.LV.matchZ $subject (${pattern.lean})';
+    }
     if (_x) {
       // A Z in the subject is a wildcard too, and an X must match exactly.
       return 'Rohd.LV.matchZ $subject ${_literal(v, '${v.width}')}';
@@ -1853,6 +3043,8 @@ class _LeanModuleBuilder {
       m is GreaterThanOrEqual ||
       m is AndUnary ||
       m is OrUnary ||
+      m is XorUnary ||
+      m is IndexGate ||
       m is RShift ||
       m is ARShift ||
       m is LShift;
@@ -1864,13 +3056,16 @@ class _LeanModuleBuilder {
   /// amount has a width of its own.
   List<String> _uniformOperands(Module m, Logic port) {
     final inputs = m.inputs.values.toList();
-    final isShift = m is RShift || m is ARShift || m is LShift;
-    final operands = isShift ? [inputs.first] : inputs;
+    final independent =
+        m is RShift || m is ARShift || m is LShift || m is IndexGate;
+    final operands = independent ? [inputs.first] : inputs;
     for (final operand in operands.skip(1)) {
       _unify(operands.first, operand);
     }
     final isFlag = m is AndUnary ||
         m is OrUnary ||
+        m is XorUnary ||
+        m is IndexGate ||
         m is Equals ||
         m is NotEquals ||
         m is LessThan ||
@@ -1895,6 +3090,68 @@ class _LeanModuleBuilder {
   }
 
   String _primitive(Module m, Logic port) {
+    if (m is ArrayMap) {
+      return _arrayMap(m, port);
+    }
+    if (m is ArrayIndex) {
+      if (!_x && !synth.invalidConstantsAsZero) {
+        throw LeanSynthesisException(
+            'ArrayIndex has an all-X invalid-index result; use fourState: '
+            'true or explicitly opt into invalidConstantsAsZero: true.');
+      }
+      final array = m.input('array') as TypedLogicArray<Logic, Object?>;
+      final a = _arg(array);
+      final element = array.arrayElements.first;
+      if (port is LogicStructure && element is LogicStructure) {
+        for (final (i, leaf) in port.leafElements.indexed) {
+          _unify(leaf, element.leafElements[i]);
+        }
+      }
+      _layout(array);
+      _layout(port);
+      _unify(port, element);
+      final dimensions = classes?.arrayDimensions[array];
+      final matrix = m.inputs.containsKey('row');
+      final perAxis = m.inputs.containsKey('axis0');
+      final indices = [
+        if (perAxis)
+          for (var axis = 0; axis < array.dimensions.length; axis++)
+            m.input('axis$axis')
+        else if (matrix) ...[m.input('row'), m.input('column')] else
+          m.input('index')
+      ];
+      final args = indices.map(_arg).toList();
+      final count = dimensions == null
+          ? LeanWidthExpr.constant(array.arrayElements.length)
+          : dimensions.reduce((a, b) => a * b);
+      final axes = matrix || perAxis
+          ? dimensions ?? array.dimensions.map(LeanWidthExpr.constant).toList()
+          : [count];
+      if (classes?.declaration != null) {
+        for (final (axis, index) in indices.indexed) {
+          _regionConstraints.add(axes[axis]
+              .le(const LeanWidthExpr.constant(2).pow(_widthExpr(index))));
+        }
+      } else {
+        _concretize(array);
+        _concretize(port);
+      }
+      _imports.add('Rohd.Spec.ArrayIndex');
+      if (perAxis) {
+        final coordinates = args.indexed.map((entry) {
+          final (axis, index) = entry;
+          final value = _x ? '($index).val' : '($index)';
+          final known = _x ? '($index).known' : 'true';
+          return '⟨${axes[axis].lean}, $value.toNat, $known⟩';
+        }).join(', ');
+        return 'Rohd.Spec.axesIndex${_x ? 'Four' : ''} '
+            '(w := ${_w(port)}) [$coordinates] $a';
+      }
+      final function = matrix ? 'matrixIndex' : 'arrayIndex';
+      return 'Rohd.Spec.$function${_x ? 'Four' : ''} '
+          '(w := ${_w(port)}) ${axes.map((e) => e.lean).join(' ')}'
+          ' $a ${args.join(' ')}';
+    }
     if (m is Mux) {
       final ports = m.inputs.values.toList();
       final control = _control(ports[0]);
@@ -1910,6 +3167,53 @@ class _LeanModuleBuilder {
       final input = m.inputs.values.single;
       _unify(input, port);
       return _arg(input);
+    }
+    final declaration = classes?.declaration;
+    if (declaration != null &&
+        (m is Concat || m is ReplicationOp || m is BusSubset)) {
+      final inputs = m.inputs.values.toList();
+      if (m is Concat) {
+        classes!.derive(port, inputs.reversed.toList(),
+            (widths) => widths.reduce((a, b) => a + b));
+      } else if (m is ReplicationOp) {
+        final count = declaration.replications[m] ??
+            LeanWidthExpr.constant(port.width ~/ inputs.single.width);
+        if (count.evaluate(declaration.values) !=
+            BigInt.from(port.width ~/ inputs.single.width)) {
+          throw LeanSynthesisException(
+              'Replication count does not match ${m.name}.');
+        }
+        _usedReplications.add(m);
+        classes!.derive(port, inputs, (widths) => widths.single * count);
+        _regionConstraints.add(
+            LeanWidthConstraint.less(const LeanWidthExpr.constant(0), count));
+      } else {
+        final slice = m as BusSubset;
+        final reversed = slice.startIndex > slice.endIndex;
+        final start = reversed ? slice.endIndex : slice.startIndex;
+        final length = (slice.endIndex - slice.startIndex).abs() + 1;
+        final bounds = declaration.slices[slice] ??
+            LeanSlice(
+                start: LeanWidthExpr.constant(start),
+                length: LeanWidthExpr.constant(length),
+                reversed: reversed);
+        if (bounds.start.evaluate(declaration.values) != BigInt.from(start) ||
+            bounds.length.evaluate(declaration.values) != BigInt.from(length) ||
+            (length > 1 && bounds.reversed != reversed)) {
+          throw LeanSynthesisException(
+              'Slice bounds do not match ${slice.name}.');
+        }
+        _usedSlices.add(slice);
+        classes!.derive(port, inputs, (_) => bounds.length);
+        _regionConstraints.addAll([
+          LeanWidthConstraint.less(
+              const LeanWidthExpr.constant(0), bounds.length),
+          LeanWidthConstraint.atMost(
+              bounds.start + bounds.length, _widthExpr(inputs.single)),
+        ]);
+      }
+      final args = inputs.map(_arg).toList();
+      return _gate(m, port, args);
     }
     final args =
         _isWidthUniform(m) ? _uniformOperands(m, port) : _operands(m, port);
@@ -2029,6 +3333,11 @@ class _LeanModuleBuilder {
       if (m is OrUnary) {
         return 'BitVec.ofBool ($a != 0#${_w(m.inputs.values.single)})';
       }
+      if (synth.genericWidths || classes?.declaration != null) {
+        final width = _w(m.inputs.values.single);
+        return 'BitVec.ofBool ((List.range $width).foldl '
+            '(fun acc i => acc ^^ BitVec.getLsbD $a i) false)';
+      }
       if (w == 1) {
         return a;
       }
@@ -2062,6 +3371,14 @@ class _LeanModuleBuilder {
     }
     if (m is BusSubset) {
       final a = args.single;
+      final bounds = classes?.declaration?.slices[m];
+      if (bounds != null) {
+        final slice = "${_x ? 'Rohd.LV.extract' : "BitVec.extractLsb'"} "
+            '${bounds.start.lean} ${bounds.length.lean} $a';
+        return bounds.reversed
+            ? '${_x ? 'Rohd.LV' : 'BitVec'}.reverse ($slice)'
+            : slice;
+      }
       if (m.startIndex > m.endIndex) {
         // A reversed slice reverses bit order: result bit 0 is
         // original[startIndex].
@@ -2076,8 +3393,9 @@ class _LeanModuleBuilder {
       return _concat(args.reversed);
     }
     if (m is ReplicationOp) {
-      final n = port.width ~/ m.inputs.values.single.width;
-      return 'BitVec.replicate $n ${args.single}';
+      final count = classes?.declaration?.replications[m]?.lean ??
+          '${port.width ~/ m.inputs.values.single.width}';
+      return '${_x ? 'Rohd.LV' : 'BitVec'}.replicate $count ${args.single}';
     }
     if (m is IndexGate) {
       // Inputs are registered as the original, then the index.
@@ -2085,6 +3403,90 @@ class _LeanModuleBuilder {
           '(BitVec.getLsbD ${args[0]} (BitVec.toNat ${args[1]}))';
     }
     throw LeanSynthesisException('Unsupported primitive ${m.runtimeType}.');
+  }
+
+  String _arrayMap(ArrayMap map, Logic port) {
+    final array = map.input('array') as TypedLogicArray<Logic, Object?>;
+    final kernels = map.elementModules;
+    final sources = Map<Module, String>.identity();
+    final dependencyIds = <String, int>{};
+    final visiting = Set<Module>.identity();
+    late final String Function(Module) dependencyType;
+    String canonicalSource(Module kernel) {
+      final cached = sources[kernel];
+      if (cached != null) {
+        return cached;
+      }
+      if (LeanSynthesizer.isSequential(kernel)) {
+        throw LeanSynthesisException(
+            'Symbolic ArrayMap requires stateless kernels throughout '
+            'their hierarchy.');
+      }
+      if (!visiting.add(kernel)) {
+        throw LeanSynthesisException(
+            'Cyclic module dependency in symbolic ArrayMap kernel.');
+      }
+      final source = analyze(kernel, dependencyType, 'MapKernel', synth).source;
+      visiting.remove(kernel);
+      return sources[kernel] = source;
+    }
+
+    dependencyType = (child) {
+      final source = canonicalSource(child);
+      final id = dependencyIds.putIfAbsent(source, () => dependencyIds.length);
+      return 'MapDependency$id';
+    };
+    String? canonical;
+    String? arguments;
+    for (final (i, kernel) in kernels.indexed) {
+      final source = canonicalSource(kernel);
+      final typeArgs = _applySignature(kernel);
+      final named = _namedChildArguments[kernel] ?? typeArgs;
+      if ((canonical != null && canonical != source) ||
+          (arguments != null && arguments != named)) {
+        throw LeanSynthesisException(
+            'Symbolic ArrayMap requires identical kernels and child arguments '
+            'at every element.');
+      }
+      canonical = source;
+      arguments = named;
+      final element = array.arrayElements[i];
+      final input = kernel.inputs.values.single;
+      final output = kernel.outputs.values.single;
+      final a = element is LogicStructure ? element.leafElements : [element];
+      final b = input is LogicStructure ? input.leafElements : [input];
+      final c = output is LogicStructure ? output.leafElements : [output];
+      for (var field = 0; field < a.length; field++) {
+        _unify(a[field], b[field]);
+        _unify(a[field], c[field]);
+      }
+      _unify(element, input);
+      _unify(element, output);
+      _layout(output);
+    }
+    _unify(array, port);
+    final packed = _arg(array);
+    final dimensions = classes?.arrayDimensions[array];
+    final count = dimensions == null
+        ? LeanWidthExpr.constant(array.arrayElements.length)
+        : dimensions.reduce((a, b) => a * b);
+    final elementWidth = _w(kernels.first.inputs.values.single);
+    final width = '(${count.lean} * $elementWidth)';
+    final type = _typeOf(kernels.first);
+    _imports
+      ..add('Rohd.Spec.ArrayMap')
+      ..add('${synth.generatedModulePrefix}.$type');
+    _instanceOf.putIfAbsent(
+        kernels.first, () => _scope.unique('elementKernel'));
+    final field = _sanitize(kernels.first.outputs.keys.single);
+    final function = '(fun element => '
+        '($type${_namedChildArguments[kernels.first] ?? ''}'
+        '${_childValidity(kernels.first)} element).$field)';
+    final input =
+        classes?.declaration == null ? packed : _transport(packed, width);
+    final mapped = 'Rohd.Spec.mapFields${_x ? 'Four' : ''} '
+        '${count.lean} $function ($input)';
+    return classes?.declaration == null ? mapped : _transport(mapped, _w(port));
   }
 
   // ---------------------------------------------------------------------------

@@ -139,6 +139,14 @@ class Sequential extends Always {
       .map((t) => (portName: t.signal.name, isPosedge: t.isPosedge))
       .toList();
 
+  /// The trigger input for asynchronous reset, or null without such a reset.
+  ///
+  /// Distinguishes reset polarity expressions from clock expressions without
+  /// inferring their role from trigger order or procedural contents.
+  String? get asynchronousResetPortName => _asynchronousResetPortName;
+
+  String? _asynchronousResetPortName;
+
   /// When `false`, an [SignalRedrivenException] will be thrown during
   /// simulation if the same signal is driven multiple times within this
   /// [Sequential].
@@ -231,6 +239,9 @@ class Sequential extends Always {
       ...posedgeTriggers,
       if (reset != null && asyncReset) reset,
     ], isPosedge: true);
+    if (reset != null && asyncReset) {
+      _asynchronousResetPortName = _triggers.last.signal.name;
+    }
     _registerInputTriggers(negedgeTriggers, isPosedge: false);
 
     if (_triggers.isEmpty) {

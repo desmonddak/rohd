@@ -1028,7 +1028,17 @@ void main() {
         Vector({'original': LogicValue.one, 'index': 0},
             {'index_output': LogicValue.one}),
         Vector({'original': LogicValue.zero, 'index': 0},
-            {'index_output': LogicValue.zero})
+            {'index_output': LogicValue.zero}),
+        Vector({'original': LogicValue.one, 'index': 1},
+            {'index_output': LogicValue.x}),
+        Vector({'original': LogicValue.zero, 'index': 255},
+            {'index_output': LogicValue.x}),
+        Vector({'original': LogicValue.one, 'index': LogicValue.x},
+            {'index_output': LogicValue.x}),
+        Vector({'original': LogicValue.zero, 'index': LogicValue.z},
+            {'index_output': LogicValue.x}),
+        Vector({'original': LogicValue.z, 'index': 0},
+            {'index_output': LogicValue.z}),
       ];
       await SimCompare.checkFunctionalVector(gtm, vectors);
       SimCompare.checkIverilogVector(gtm, vectors);
