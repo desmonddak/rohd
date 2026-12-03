@@ -286,14 +286,15 @@ class Explorer {
         ];
         if (points.every((p) => p != null)) {
           final sizes = discovery.sizes;
-          store!.record(key, output: jsonEncode({
-            'sizes': [sizes.$1, sizes.$2, sizes.$3],
-            'report': report.toJson(),
-            'points': [
-              for (final (index, p) in discovery.points.indexed)
-                [p.at, p.role, points[index]!]
-            ],
-          }));
+          store!.record(key,
+              output: jsonEncode({
+                'sizes': [sizes.$1, sizes.$2, sizes.$3],
+                'report': report.toJson(),
+                'points': [
+                  for (final (index, p) in discovery.points.indexed)
+                    [p.at, p.role, points[index]!]
+                ],
+              }));
         }
       }
     }
@@ -310,16 +311,21 @@ class Explorer {
           () => recorded
               ? signature.reconstruct(p.point,
                   number: number, width: width, length: length)
-              : signature.construct(p.point,
-                  number: number, width: width, length: length).module,
+              : signature
+                  .construct(p.point,
+                      number: number, width: width, length: length)
+                  .module,
           lake,
           at: p.at,
           role: p.role,
           stimulusKey: settings == null
               ? null
               : jsonEncode([
-                  simulationSources, signature.library, signature.name,
-                  [number, width, length], settings
+                  simulationSources,
+                  signature.library,
+                  signature.name,
+                  [number, width, length],
+                  settings
                 ]));
     }
   }
@@ -662,8 +668,11 @@ class Explorer {
           ),
         for (final (index, region) in regions.indexed)
           for (final edge in region.edges)
-            (at: _describe(edge.point), role: '${index + 1}, an edge',
-            point: edge.point),
+            (
+              at: _describe(edge.point),
+              role: '${index + 1}, an edge',
+              point: edge.point
+            ),
       ],
     );
   }
@@ -824,9 +833,8 @@ class Explorer {
         final identity = stimulus.recordFingerprint;
         final key = identity == null
             ? null
-            : jsonEncode([
-                'ROHD exploration Lean 1', identity, leanLibrary, name
-              ]);
+            : jsonEncode(
+                ['ROHD exploration Lean 1', identity, leanLibrary, name]);
         final store = key == null ? null : ResultStore('exploration-lean');
         final prepared =
             key != null && stimulus.reused ? store!.lookup(key) : null;

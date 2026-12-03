@@ -325,20 +325,19 @@ class ComponentReport {
   /// A report as [toJson] wrote it.
   factory ComponentReport.fromJson(Map<String, dynamic> json) {
     List<String> strings(Object? list) => (list! as List).cast<String>();
-    final report =
-        ComponentReport(json['name'] as String, json['library'] as String)
-          ..how = json['how'] as String
-          ..obstacle = json['obstacle'] as String?
-          ..built = json['built'] as int
-          ..rejected = json['rejected'] as int
-          ..failed = json['failed'] as int
-          ..elaboration =
-              Duration(milliseconds: json['elaborationMilliseconds'] as int)
-          ..reusedDiscovery = json['reusedDiscovery'] as bool? ?? false
-          ..work = Duration(milliseconds: json['workMilliseconds'] as int)
-          ..reusedStimuli = json['reusedStimuli'] as int? ?? 0
-          ..reusedLeanTranslations =
-              json['reusedLeanTranslations'] as int? ?? 0;
+    final report = ComponentReport(
+        json['name'] as String, json['library'] as String)
+      ..how = json['how'] as String
+      ..obstacle = json['obstacle'] as String?
+      ..built = json['built'] as int
+      ..rejected = json['rejected'] as int
+      ..failed = json['failed'] as int
+      ..elaboration =
+          Duration(milliseconds: json['elaborationMilliseconds'] as int)
+      ..reusedDiscovery = json['reusedDiscovery'] as bool? ?? false
+      ..work = Duration(milliseconds: json['workMilliseconds'] as int)
+      ..reusedStimuli = json['reusedStimuli'] as int? ?? 0
+      ..reusedLeanTranslations = json['reusedLeanTranslations'] as int? ?? 0;
     report.partOf.addAll(strings(json['partOf']));
     report.parts.addAll(strings(json['parts']));
     report.findings.addAll(strings(json['findings']));
@@ -350,9 +349,8 @@ class ComponentReport {
             'toggle' => bool.tryParse(value) ?? value,
             _ => value,
           };
-      List<Object> values(String key) => [
-            for (final value in strings(knob[key])) valueOf(value)
-          ];
+      List<Object> values(String key) =>
+          [for (final value in strings(knob[key])) valueOf(value)];
       report.knobs[knob['path'] as String] = KnobReport(
           knob['path'] as String, kind, valueOf(knob['start'] as String))
         ..accepted.addAll(values('accepted'))

@@ -122,10 +122,10 @@ class ModuleSignature {
   /// [NotSynthesizedException] if an argument cannot be made up, and
   /// whatever the constructor throws if it does not accept what was.
   ({Module module, Map<String, Object> point}) construct(
-      Map<String, Object> point,
-      {int number = 4,
-      int width = 8,
-      int length = 2}) =>
+          Map<String, Object> point,
+          {int number = 4,
+          int width = 8,
+          int length = 2}) =>
       _construct(point, number, width, length, recorded: false);
 
   /// Reconstructs a point recorded by exploration of this exact builder.

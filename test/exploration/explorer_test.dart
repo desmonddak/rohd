@@ -184,8 +184,7 @@ void main() {
 
   test('a small boundary seed can build a zero-indexed singleton', () async {
     final signature = ModuleSignature('IndexedSingleton', 'test.dart', (args) {
-      final indices =
-          args.list('indices', (_) => args.number('indices[]'));
+      final indices = args.list('indices', (_) => args.number('indices[]'));
       if (indices.length != 1 || indices.single != 0) {
         throw ArgumentError('The only source index in a singleton is zero.');
       }
@@ -245,8 +244,10 @@ void main() {
     expect(builds, coldRepresentatives);
     expect(warm.checks.map((c) => (c.at, c.outcome)),
         cold.checks.map((c) => (c.at, c.outcome)));
-    expect(warm.checks, everyElement(
-        isA<CheckReport>().having((c) => c.reused, 'reused', isTrue)));
+    expect(
+        warm.checks,
+        everyElement(
+            isA<CheckReport>().having((c) => c.reused, 'reused', isTrue)));
 
     expect((await exploreWith('v2')).reusedDiscovery, isFalse);
     expect((await exploreWith('v1', limit: 6)).reusedDiscovery, isFalse);
@@ -256,8 +257,9 @@ void main() {
     final explorer = Explorer(
         lean: false, budget: Duration.zero, elaboration: Duration.zero);
     for (var run = 0; run < 2; run++) {
-      final report = (await explorer.explore(
-          [signatures[1]], discoverySources: 'timed Tally')).single;
+      final report = (await explorer
+              .explore([signatures[1]], discoverySources: 'timed Tally'))
+          .single;
       expect(report.fromSignature, isTrue);
       expect(report.reusedDiscovery, isFalse);
     }
@@ -270,9 +272,9 @@ void main() {
       return;
     }
     Future<ComponentReport> runOne() async => (await Explorer(
-            maxPoints: 1,
-            budget: const Duration(seconds: 30),
-            systemVerilog: false)
+                maxPoints: 1,
+                budget: const Duration(seconds: 30),
+                systemVerilog: false)
             .explore([signatures[1]], simulationSources: 'Tally observation'))
         .single;
 
