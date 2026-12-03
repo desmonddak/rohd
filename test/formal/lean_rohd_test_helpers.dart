@@ -12,6 +12,8 @@ import 'dart:math';
 import 'package:rohd/lean.dart';
 import 'package:rohd/rohd.dart';
 
+export 'package:rohd/lean.dart' show rohdEventTrace;
+
 /// The kinds of ROHD construct found in every module modeled through
 /// [leanDutModel] or [leanModelOf], for checking that tests cover them all.
 final Set<String> leanConstructsSeen = {};
@@ -151,9 +153,10 @@ Future<String> leanRandomCosim(LeanModel model, Logic clk,
     for (final name in names) {
       final width = model.top.inputs[name]!.width;
       final value = name == reset
-          ? (cycle < resetCycles || rng.nextInt(16) == 0 ? 1 : 0)
-          : rng.nextInt(1 << width);
-      model.driveInput(name, LogicValue.ofInt(value, width));
+          ? LogicValue.ofInt(
+              cycle < resetCycles || rng.nextInt(16) == 0 ? 1 : 0, width)
+          : rng.nextLogicValue(width: width);
+      model.driveInput(name, value);
     }
   }, cycles: cycles, fallingEdge: fallingEdge);
 }

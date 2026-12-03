@@ -25,6 +25,7 @@ For documentation, guides, and more, [**visit the ROHD Website!**](https://intel
 - [API Docs](https://intel.github.io/rohd/rohd/rohd-library.html)
 - [Blog](https://intel.github.io/rohd-website/blog/)
 - [Contributing](https://github.com/intel/rohd/blob/main/CONTRIBUTING.md)
+- [Experimental Lean parameter-space validation](doc/formal_verification.md)
 
 ### Platform Requirements
 

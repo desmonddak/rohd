@@ -65,6 +65,17 @@ const _modeledModules = {
   'FlipFlop': 'FlipFlop',
 };
 
+/// Modeled primitives covered by dedicated parameterized-family tests rather
+/// than the fixed gate/structure inventories.
+const _familyModules = {
+  // Symbolic dimensions, index capacity and raw four-state exceptional regions
+  // are exercised in lean_layouts_test.dart.
+  'ArrayIndex',
+  // Uniform count-parametric kernels and raw field mappings are exercised in
+  // lean_array_map_test.dart.
+  'ArrayMap',
+};
+
 /// Module classes that the synthesizer rejects, each by a test in the
 /// structure tests' "Unsupported constructs are rejected" group.
 const _rejectedModules = {
@@ -156,6 +167,7 @@ void main() {
         unorderedEquals({
           ...leanGateClasses.keys,
           ..._modeledModules.keys,
+          ..._familyModules,
           ..._rejectedModules,
           ..._otherModules,
         }),

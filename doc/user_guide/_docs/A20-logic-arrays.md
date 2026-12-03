@@ -337,7 +337,141 @@ typed array from multiple choices. Specify the array type parameter on
 
 Use `elements` to inspect immediate children, `arrayElements` or `indexedElements` to traverse declared array positions, and `leafElements` only when fully recursive traversal is intended. The normal `[n]` operator selects the `n`th packed bit for both `LogicArray` and `Logic`; use `at` for multidimensional typed element indexing.
 
+## Mapping an element module over an array
+
+`ArrayMap<T>` composes one single-input, single-output module per configured
+element and preserves the array's dimensions and element layout:
+
+```dart
+class InvertElement extends Module {
+  InvertElement(Logic dataIn)
+      : super(definitionName: 'InvertElement_W${dataIn.width}') {
+    dataIn = addInput('dataIn', dataIn, width: dataIn.width);
+    addOutput('out', width: dataIn.width) <= ~dataIn;
+  }
+}
+
+final samples = LogicArray([2, 3], 8);
+final inverted = ArrayMap<Logic>(samples, InvertElement.new).mapped;
+```
+
+The builder must register its argument as its only input and expose its
+result as its only output. Output type/layout must match the input element.
+Typed structures use `addTypedInput`/`addTypedOutput` inside the kernel and
+retain their field API in the mapped array. Empty arrays and zero-width
+elements are rejected. Symbolic Lean mapping supports uniform stateless kernel
+hierarchies, comparing the complete generated dependency structure and symbolic
+arguments at every position. It explicitly rejects state anywhere in a kernel
+hierarchy or heterogeneous maps.
+
+## Symbolic verification of nested array families
+
+Experimental Lean parameterization can bind nested heterogeneous payloads,
+general element permutations and independently clocked register banks without
+unrolling a seed configuration. Declare each array boundary's independent
+`arrayDimensions` and each varying scalar field width. Dimension provenance
+is carried through nested typed ports; a repeated inner field is not frozen
+to its configured count.
+
+`LeanParameterization.arrayPermutations` checks existing destination-to-source
+wires against symbolic index expressions. For example, with `n` denoting
+parameter `N` and `index` denoting the reserved schema variable:
+
+```dart
+arrayPermutations: {
+  target: LeanArrayPermutation(
+    source: source,
+    forward: n - const LeanWidthExpr.constant(1) - index,
+    backward: n - const LeanWidthExpr.constant(1) - index,
+    proof: 'exact Rohd.Spec.ArrayPermutation.reverse_laws N',
+  ),
+},
+```
+
+Both arrays need compatible annotated cardinalities and element layouts.
+Every configured leaf wire is checked, and Lean must prove the expressions
+are bounded and mutually inverse for all symbolic indices. Total expression
+schemas are supported; expressions with partial-operation requirements are
+rejected. The annotation does not construct hardware or infer a family from
+a sampled permutation.
+
+`arrayRegisterBanks` similarly checks one direct child `FlipFlop` per output
+element against arrays of data, clocks, enables, resets and reset values:
+
+```dart
+arrayRegisterBanks: {
+  q: LeanArrayRegisterBank(
+    data: data,
+    clocks: clocks,
+    enables: enables,
+    resets: resets,
+    resetValues: resetValues,
+    asyncReset: true,
+  ),
+},
+```
+
+Control arrays have one bit per element and the same symbolic cardinality
+as the payload array. This requires four-state event-driven synthesis.
+Both payload counts and the number of independent clock/reset domains remain
+symbolic. The asynchronous mode and optional `activeLow` reset inversion are
+uniform within each bank; this is settled-event validation, not physical CDC
+or reset-release analysis. Intentional ROHD/RTL initial-X/Z and invalid-control
+differences remain explicit.
+
+See the [formal verification guide](../../formal_verification.md) for proof
+obligations, nested-schema bindings and raw multi-backend replay.
+
 ## Index-based Selection in an Array
+
+`ArrayIndex<T>` provides type-preserving runtime selection directly from a
+`TypedLogicArray`, including `LogicArray`:
+
+```dart
+final values = LogicArray([2, 3], 8);
+final index = Logic(width: 3);
+final selected = ArrayIndex<Logic>(values, index).selected;
+```
+
+The unsigned index follows flattened `arrayElements` order, so index 3
+selects row 1, column 0 in this example. A valid selection preserves X/Z
+payload bits. Unknown or out-of-range indices return all X. Arrays must be
+nonempty with positive-width elements, and the index must be wide enough
+to address every element. This differs from the configurable defaults of
+`selectIndex` and `selectFrom` below; those methods are unchanged.
+
+For a rank-two array, use separate unsigned row and column buses with
+`ArrayIndex.matrix`:
+
+```dart
+final row = Logic(); // rows 0 and 1
+final column = Logic(width: 2); // columns 0, 1 and 2
+final selectedCell = ArrayIndex<Logic>.matrix(values, row, column).selected;
+```
+
+Each bus must be wide enough for its entire axis. Unknown or out-of-range
+values on either axis produce all X. Column 3 is invalid here even for row 0;
+it never aliases row 1, column 0. Selection uses nested cases rather than
+finite-width index multiplication/addition, avoiding offset overflow.
+
+For any positive rank, `ArrayIndex.axes` takes one independently sized bus
+per dimension in the same order as the array's dimensions:
+
+```dart
+final volume = LogicArray([2, 3, 4], 8);
+final plane = Logic();
+final volumeRow = Logic(width: 2);
+final volumeColumn = Logic(width: 2);
+final voxel = ArrayIndex<Logic>.axes(
+  volume,
+  [plane, volumeRow, volumeColumn],
+).selected;
+```
+
+The number of buses must match the rank, and each bus must address its
+entire dimension. Unknown or out-of-range values on **any** axis return all
+X; row 3 above is invalid rather than an alias of the next plane. This uses
+the same nested-case, type-preserving semantics as `ArrayIndex.matrix`.
 
 The [`selectIndex`](https://intel.github.io/rohd/rohd/IndexedLogic/selectIndex.html) and [`selectFrom`](https://intel.github.io/rohd/rohd/Logic/selectFrom.html) methods are used to select a value from a `LogicArray` or from a list of `Logic` elements based on an index. These methods are useful for creating dynamic selection logic in hardware design. They can be used in 2 ways as shown below.
 

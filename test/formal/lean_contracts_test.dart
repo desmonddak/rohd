@@ -108,6 +108,13 @@ class _PlainDelay extends _Delay {
   }
 }
 
+class _SequentialDelay extends _Delay {
+  _SequentialDelay(super.clk, super.d)
+      : super(definitionName: 'ContractSequentialDelay') {
+    Sequential(clk, [q < d]);
+  }
+}
+
 /// Holds the opposite of what it was given.
 class _InvertedDelay extends _Delay {
   _InvertedDelay(super.clk, super.d)
@@ -168,8 +175,8 @@ class _Mean extends Module {
 }
 
 class _NestedMean extends Module {
-  _NestedMean(Logic clk, Logic a, Logic b,
-      _Summer Function(Logic a, Logic b) summer)
+  _NestedMean(
+      Logic clk, Logic a, Logic b, _Summer Function(Logic a, Logic b) summer)
       : super(definitionName: 'ContractNestedMean') {
     clk = addInput('clk', clk);
     a = addInput('a', a, width: a.width);
@@ -238,6 +245,102 @@ void main() {
     ResultStore.rootOverride = null;
     records.deleteSync(recursive: true);
     await Simulator.reset();
+  });
+
+  // Neither written terms nor reference-state maps may specialize the
+  // inferred width to the seed when a child is replaced.
+  test('inferred symbolic widths survive written and reference contracts',
+      () async {
+    final placed = _TwoPlaced(Logic(width: 65));
+    await placed.build();
+    final hardware =
+        LeanModel(placed, synthesizer: LeanSynthesizer(genericWidths: true));
+    final abstracted = await hardware.abstracted([
+      LeanContract('SymbolicIdentity',
+          appliesTo: (m) => m is _Placed,
+          outputs: (_) => {'y': 'a'},
+          proof: 'simp')
+    ]);
+    final checks = LeanChecks()..addContractChecks(abstracted);
+
+    final line = _Line(Logic(), Logic(width: 65), _InvertedDelay.new);
+    await line.build();
+    final stateful =
+        LeanModel(line, synthesizer: LeanSynthesizer(genericWidths: true));
+    final reference = await stateful.abstracted([
+      LeanContract.reference('SymbolicDelay',
+          appliesTo: _delays.appliesTo,
+          reference: _delays.reference!,
+          stateMap: _delays.stateMap,
+          proof: 'simp <;> rfl')
+    ]);
+    checks.addContractChecks(reference);
+    await checks.run();
+  });
+
+  // Both rails remain symbolic, including X and Z, across combinational
+  // cuts and reference-state mappings.
+  test('four-state written and reference contracts preserve symbolic rails',
+      () async {
+    final two = _TwoPlaced(Logic(width: 65));
+    await two.build();
+    final hardware = LeanModel(two,
+        synthesizer: LeanSynthesizer(fourState: true, genericWidths: true));
+    final abstracted = await hardware.abstracted([
+      LeanContract('FourStateInversion',
+          appliesTo: (m) => m is _Placed,
+          outputs: (_) => {'y': 'Rohd.LV.not (Rohd.LV.not a)'},
+          proof: 'simp')
+    ]);
+    final line = _Line(Logic(), Logic(width: 65), _PlainDelay.new);
+    await line.build();
+    final stateful = LeanModel(line,
+        synthesizer: LeanSynthesizer(fourState: true, genericWidths: true));
+    final reference = await stateful.abstracted([
+      LeanContract.reference('FourStateDelay',
+          appliesTo: (m) => m is _Delay,
+          reference: (m) =>
+              _SequentialDelay(Logic(), Logic(width: m.outputs['q']!.width)),
+          proof: 'simp <;> rfl')
+    ]);
+    final checks = LeanChecks();
+    for (final (name, model) in [
+      ('FourStateInversion', abstracted),
+      ('FourStateDelay', reference)
+    ]) {
+      final closed = model.abstracts!;
+      checks.add(
+          closed,
+          '${model.linkCheck}\n'
+          '#kernel_checked ${closed.topName}_is_${model.topName}',
+          others: [model]);
+      for (final obligation in model.contractObligations) {
+        checks.add(
+            obligation.model,
+            '${obligation.body}\n'
+            '#kernel_checked ${obligation.model.topName}_meets_$name',
+            others: obligation.others);
+      }
+    }
+    await checks.run();
+  });
+
+  // Double NOT normalizes Z to X: the two-state identity must not leak into
+  // a four-state contract, even though its ordinary binary samples agree.
+  test('four-state contracts reject the false double-inversion identity',
+      () async {
+    final two = _TwoPlaced(Logic());
+    await two.build();
+    final model = LeanModel(two, synthesizer: LeanSynthesizer(fourState: true));
+    final abstracted = await model.abstracted([
+      LeanContract('FalseFourStateIdentity',
+          appliesTo: (m) => m is _Placed, outputs: (_) => {'y': 'a'})
+    ]);
+    final result = await (LeanChecks()..addContractChecks(abstracted)).build();
+    expect(result, isNotNull);
+    expect(result!.exitCode, isNot(0),
+        reason: 'Four-state Z cannot be equated to its normalized X value.');
+    expect(result.output, contains('counterexample'));
   });
 
   test('a model from contracts does not depend on what meets them', () async {
@@ -405,18 +508,20 @@ void main() {
       Future<LeanChecks> checks(LeanModel hardware) async {
         final opened = await hardware.abstracted([_adds], recursive: true);
         expect(opened.opened.single.module, isA<_Summer>());
-        expect(
-            hardware.top.subModules,
+        expect(hardware.top.subModules,
             isNot(contains(opened.opened.single.module)));
         final t = opened.topName;
         return LeanChecks()
-          ..add(opened, '''
+          ..add(
+              opened,
+              '''
 theorem ${t}_nextMean (s : $t.State) (clk : BitVec 1) (a b : BitVec $_width) :
     ($t.out ($t.step s clk a b) clk a b).mean =
       BitVec.extractLsb' 1 $_width (addWide a b) ∧
     ($t.out s clk a b).odd = BitVec.extractLsb' 0 1 (a ^^^ b) := by
   ${opened.bvDecideTactic()}
-''', suffix: 'Claim')
+''',
+              suffix: 'Claim')
           ..addContractChecks(opened);
       }
 
