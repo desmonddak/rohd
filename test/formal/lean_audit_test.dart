@@ -32,6 +32,12 @@ void main() {
     expect(records, isNotEmpty,
         reason: 'Run the tests in test/formal first to record checks.');
     final wrong = <String>[];
+    final workers = int.parse(Platform.environment['ROHD_LEAN_WORKERS'] ??
+        '${(Platform.numberOfProcessors ~/ 2).clamp(1, 16)}');
+    if (workers < 1) {
+      throw ArgumentError.value(
+          workers, 'ROHD_LEAN_WORKERS', 'Must be positive.');
+    }
     final scratch = Directory.systemTemp.createTempSync('rohd_lean_audit_');
     var next = 0;
     Future<void> worker() async {
@@ -60,10 +66,7 @@ void main() {
       }
     }
 
-    await Future.wait([
-      for (var i = 0; i < (Platform.numberOfProcessors ~/ 2).clamp(1, 16); i++)
-        worker()
-    ]);
+    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
     scratch.deleteSync(recursive: true);
     expect(wrong, isEmpty, reason: wrong.join('\n'));
   }, timeout: Timeout.none);

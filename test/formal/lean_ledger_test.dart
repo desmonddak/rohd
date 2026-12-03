@@ -77,12 +77,15 @@ void main() {
       ..createSync(recursive: true)
       ..writeAsStringSync('# What has passed.\n'
           '${LeanLedger.provedHash(stamped)}\n');
+    // A ledger with its own root does not consult the package record.
+    expect(ledger().lookup(stamped), isNull);
     final hits = LeanLedger.provedHits;
     expect(withRecord().lookup(stamped)?.passed, isTrue);
     expect(withRecord().hasCurrentPass(stamped), isTrue);
-    expect(LeanLedger.provedHits, hits + 2);
-    // Not by a ledger that is given a root of its own.
-    expect(ledger().lookup(stamped), isNull);
+    expect(LeanLedger.provedHits, hits + 1);
+    expect(ledger().records, [(text: stamped, passed: true)]);
+    // The full check is now available for independent replay.
+    expect(ledger().lookup(stamped)?.passed, isTrue);
     // Only exactly that text.
     expect(withRecord().lookup('$stamped\n'), isNull);
 
@@ -127,4 +130,55 @@ void main() {
     expect(
         records.lookup('${records.stampFor(dependent)}\n$dependent'), isNull);
   });
+
+  test('parallel proof collectors retain every check', () async {
+    final collected = Directory('${root.path}/passed')..createSync();
+    final worker = File('${package.path}/collector.dart')
+      ..writeAsStringSync(r'''
+import 'dart:io';
+import 'dart:isolate';
+import 'package:rohd/lean.dart';
+
+Future<void> main(List<String> args) async {
+  await Future.wait([
+    for (var isolate = 0; isolate < 2; isolate++)
+      Isolate.run(() {
+        final ledger = LeanLedger(LeanProject.locate(package: Directory(args[0])),
+            root: Directory('${args[1]}/worker_${args[2]}_$isolate'),
+            usesProvedRecord: true);
+        for (var i = 0; i < 64; i++) {
+          ledger.record('worker_${args[2]}_isolate_${isolate}_check_$i');
+        }
+      }),
+  ]);
+}
+''');
+    final results = await Future.wait([
+      for (var i = 0; i < 4; i++)
+        Process.run(Platform.resolvedExecutable, [
+          '--packages=${Directory.current.path}/.dart_tool/package_config.json',
+          worker.path,
+          package.path,
+          root.path,
+          '$i',
+        ], environment: {
+          'ROHD_RECORD_PROOFS': collected.path
+        }),
+    ]);
+    for (final result in results) {
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+    }
+    final found = {
+      for (final file in collected.listSync(recursive: true).whereType<File>())
+        ...LeanLedger.readProvedRecord(file)
+    };
+    final expected = {
+      for (var i = 0; i < 4; i++)
+        for (var j = 0; j < 2; j++)
+          for (var k = 0; k < 64; k++)
+            LeanLedger.provedHash('worker_${i}_isolate_${j}_check_$k')
+    };
+    expect(found.difference(expected), isEmpty);
+    expect(expected.difference(found), isEmpty);
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

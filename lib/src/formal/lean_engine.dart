@@ -337,14 +337,18 @@ class LeanLedger {
         }
       : {};
 
-  /// Notes in the file named by `ROHD_RECORD_PROOFS`, if any, that the
+  static final _collections = <String, File>{};
+
+  /// Notes under the directory named by `ROHD_RECORD_PROOFS`, if any, that the
   /// check [text] has passed, for `tool/validation/record_proofs.dart`.
   static void _note(String text) {
     final collecting = Platform.environment['ROHD_RECORD_PROOFS'];
     if (collecting != null && collecting.isNotEmpty) {
-      // One short line, so that tests running at once do not mix theirs.
-      File(collecting)
-          .writeAsStringSync('${provedHash(text)}\n', mode: FileMode.append);
+      // Isolates share process-level file locks, so each needs its own file.
+      _collections.putIfAbsent(collecting, () {
+        final directory = Directory(collecting).createTempSync('collector_');
+        return File('${directory.path}/passed.txt');
+      }).writeAsStringSync('${provedHash(text)}\n', mode: FileMode.append);
     }
   }
 
@@ -465,6 +469,8 @@ class LeanLedger {
       return null;
     }
     provedHits++;
+    // Keep the full text so independent audits include package-record hits.
+    _store.record(text);
     _note(text);
     return (passed: true, output: '');
   }

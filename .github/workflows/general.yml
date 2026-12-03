@@ -21,6 +21,7 @@ jobs:
       - devcontainer-tests
       - vscode-extension
       - macos-bridge-test
+      - formal-validation
     if: ${{ always() }}
     permissions: {}
     timeout-minutes: 5
@@ -34,13 +35,15 @@ jobs:
           CONTAINER_RESULT: ${{ needs.devcontainer-tests.result }}
           VSCODE_EXTENSION_RESULT: ${{ needs.vscode-extension.result }}
           MACOS_BRIDGE_RESULT: ${{ needs.macos-bridge-test.result }}
+          FORMAL_RESULT: ${{ needs.formal-validation.result }}
         run: |
           [[           "$SOURCE_RESULT" == success &&
           "$TEST_RESULT" == success &&
           "$WINDOWS_RESULT" == success &&
           "$CONTAINER_RESULT" == success &&
           "$VSCODE_EXTENSION_RESULT" == success &&
-          "$MACOS_BRIDGE_RESULT" == success ]]
+          "$MACOS_BRIDGE_RESULT" == success &&
+          "$FORMAL_RESULT" == success ]]
 
   macos-bridge-test:
     name: macOS bridge staging (${{ matrix.runner }})
@@ -55,6 +58,41 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test native bridge staging
         run: bash tool/test/devtools_macos_bridge_test.sh
+
+  formal-validation:
+    name: Lean Formal Validation
+    permissions: {}
+    timeout-minutes: 120
+    runs-on: ${{ github.repository_owner == 'intel' && 'intel-ubuntu-latest' || 'ubuntu-latest' }}
+    env:
+      ROHD_CACHE: ${{ runner.temp }}/rohd-formal-cache
+      ROHD_LEAN_WORKERS: '2'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter SDK
+        uses: flutter-actions/setup-flutter@v2
+        with:
+          channel: stable
+          version: 3.47.2
+
+      - name: Install project dependencies
+        run: tool/gh_actions/install_dependencies.sh
+
+      - name: Install Icarus Verilog
+        run: tool/gh_actions/install_iverilog.sh
+
+      - name: Install and build Lean
+        run: bash tool/validation/install_lean.sh
+
+      - name: Verify all proof records
+        run: bash tool/validation/run_lean.sh check --concurrency=2 --no-retry
+
+      - name: Independently audit recorded checks without cached results
+        env:
+          ROHD_IGNORE_CACHE: '1'
+        run: bash tool/validation/run_lean.sh audit
 
   source-checks:
     name: Source Checks

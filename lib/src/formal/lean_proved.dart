@@ -78,7 +78,7 @@ Future<int> recordProvedChecks(List<String> arguments) async {
 
   final scratch = Directory.systemTemp.createTempSync('rohd_proved_');
   try {
-    final collected = File('${scratch.path}/passed.txt')..createSync();
+    final collected = Directory('${scratch.path}/passed')..createSync();
     final process = await Process.start(Platform.resolvedExecutable,
         ['test', '--reporter=failures-only', ...passedOn, ...files],
         environment: {
@@ -94,13 +94,22 @@ Future<int> recordProvedChecks(List<String> arguments) async {
     }
     final record = LeanProject.locate().provedRecord;
     final before = LeanLedger.readProvedRecord(record);
-    final found = LeanLedger.readProvedRecord(collected);
+    final found = {
+      for (final file in collected.listSync(recursive: true).whereType<File>())
+        ...LeanLedger.readProvedRecord(file)
+    };
     final after = paths.isEmpty ? found : {...before, ...found};
     final added = after.difference(before).length;
     final dropped = before.difference(after).length;
     stdout.writeln('${files.length} test files made ${found.length} checks '
         'that passed: $added to add to the record and $dropped to drop.');
     if (check) {
+      for (final hash in after.difference(before).toList()..sort()) {
+        stdout.writeln('Missing proof record: $hash');
+      }
+      for (final hash in before.difference(after).toList()..sort()) {
+        stdout.writeln('Obsolete proof record: $hash');
+      }
       return added + dropped == 0 ? 0 : 1;
     }
     if (added + dropped > 0 || !record.existsSync()) {

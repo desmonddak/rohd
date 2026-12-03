@@ -13,6 +13,7 @@ from the repository root unless a tool's documentation says otherwise.
 | [gh_actions/](./gh_actions) | Implements GitHub Actions setup, validation, and test steps. |
 | [gh_codespaces/](./gh_codespaces) | Configures GitHub Codespaces and development containers. |
 | [test/](./test) | Contains hermetic regression tests for shell, workflow, and release helpers. |
+| [validation/](./validation) | Installs Lean, runs formal checks and audits, and maintains proof records. |
 
 The root runners work on Windows, Linux, and macOS without Bash or Make:
 
