@@ -81,16 +81,26 @@ theorem sampled_steps {S I : Type} (states : Nat → S) (inputs : Nat → I)
     (fun t ht hlt => hold t (complete n t (by omega) hlt))
   exact held.trans (advance (sample n) (active n))
 
-/-- Every stage receives the preceding stage's old value. -/
-def pipelineShift {α : Type} : List α → α → List α
-  | [], _ => []
-  | q :: rest, data => data :: pipelineShift rest q
+/-- Arbitrary stage computations, evaluated from the preceding stage's old value. -/
+def pipelineComputeShift {α : Type u} : List α → α → (Nat → α → α) → List α
+  | [], _, _ => []
+  | q :: rest, data, fs =>
+    fs 0 data :: pipelineComputeShift rest q (fun i => fs (i + 1))
 
-theorem pipelineShift_length {α : Type} (qs : List α) (data : α) :
-    (pipelineShift qs data).length = qs.length := by
+/-- Every stage receives the preceding stage's old value. -/
+def pipelineShift {α : Type u} (qs : List α) (data : α) : List α :=
+  pipelineComputeShift qs data (fun _ => id)
+
+theorem pipelineShift_eq_take {α : Type u} (qs : List α) (data : α) :
+    pipelineShift qs data = (data :: qs).take qs.length := by
   induction qs generalizing data with
   | nil => rfl
-  | cons q rest ih => simp [pipelineShift, ih]
+  | cons q rest ih =>
+    simpa [pipelineShift, pipelineComputeShift] using congrArg (List.cons data) (ih q)
+
+theorem pipelineShift_length {α : Type u} (qs : List α) (data : α) :
+    (pipelineShift qs data).length = qs.length := by
+  simp [pipelineShift_eq_take]
 
 def pipelineNext (qs : List (BitVec w)) (data : BitVec w)
     (enable reset : BitVec 1) : List (BitVec w) :=
@@ -100,10 +110,7 @@ def pipelineNext (qs : List (BitVec w)) (data : BitVec w)
 theorem pipeline_reset (qs : List (BitVec w)) (data : BitVec w)
     (enable : BitVec 1) :
     pipelineNext qs data enable 1#1 = List.replicate qs.length 0#w := by
-  induction qs with
-  | nil => simp [pipelineNext]
-  | cons q qs ih =>
-    simpa [pipelineNext, List.replicate_succ] using congrArg (List.cons 0#w) ih
+  simp [pipelineNext, List.map_const']
 
 theorem pipeline_hold (qs : List (BitVec w)) (data : BitVec w) :
     pipelineNext qs data 0#1 0#1 = qs := by simp [pipelineNext]
@@ -123,89 +130,6 @@ def delaySignal {α : Type} (initial : α) (input : Nat → α) : Nat → α
   | 0 => initial
   | t + 1 => input t
 
-/-- Serial composition of any number of unit-delay contracts. -/
-def pipelineSignal {α : Type} (initial : List α) (input : Nat → α) : Nat → α :=
-  initial.foldl (fun signal q => delaySignal q signal) input
-
-theorem pipelineSignal_cons {α : Type} (q : α) (qs : List α) (input : Nat → α) :
-    pipelineSignal (q :: qs) input = pipelineSignal qs (delaySignal q input) := rfl
-
-/-- Symbolic depth and arbitrary data: no bounded unrolling or depth sweep. -/
-theorem pipeline_latency {α : Type} (initial : List α) (input : Nat → α)
-    (t : Nat) : pipelineSignal initial input (t + initial.length) = input t := by
-  induction initial generalizing input t with
-  | nil => rfl
-  | cons q qs ih =>
-    rw [pipelineSignal_cons, List.length_cons]
-    rw [show t + (qs.length + 1) = (t + 1) + qs.length by omega, ih]
-    rfl
-
-/-- State shifting and composition of stage contracts describe the same cycle. -/
-theorem pipelineSignal_shift {α : Type} (qs : List α) (input : Nat → α)
-    (t : Nat) :
-    pipelineSignal (pipelineShift qs (input 0)) (fun k => input (k + 1)) t =
-      pipelineSignal qs input (t + 1) := by
-  induction qs generalizing input with
-  | nil => rfl
-  | cons q rest ih =>
-    simp only [pipelineShift, pipelineSignal_cons]
-    have hsignal :
-        delaySignal (input 0) (fun k => input (k + 1)) = input := by
-      funext k
-      cases k <;> rfl
-    rw [hsignal]
-    exact ih (delaySignal q input)
-
-def pipelineAdvance {α : Type} : List α → (Nat → α) → Nat → List α
-  | qs, _, 0 => qs
-  | qs, input, t + 1 =>
-    pipelineAdvance (pipelineShift qs (input 0)) (fun k => input (k + 1)) t
-
-theorem pipelineSignal_zero {α : Type} (qs : List α) (input : Nat → α) :
-    pipelineSignal qs input 0 = qs.getLastD (input 0) := by
-  induction qs generalizing input with
-  | nil => rfl
-  | cons q rest ih =>
-    rw [pipelineSignal_cons, ih]
-    cases rest <;> rfl
-
-/-- Structural state execution agrees with serial composition of stage contracts. -/
-theorem pipelineAdvance_output {α : Type} (qs : List α) (input : Nat → α)
-    (t : Nat) :
-    (pipelineAdvance qs input t).getLastD (input t) =
-      pipelineSignal qs input t := by
-  induction t generalizing qs input with
-  | zero => exact (pipelineSignal_zero qs input).symm
-  | succ t ih =>
-    rw [pipelineAdvance, ih]
-    exact pipelineSignal_shift qs input t
-
-theorem pipelineAdvance_succ {α : Type} (qs : List α) (input : Nat → α)
-    (t : Nat) :
-    pipelineAdvance qs input (t + 1) =
-      pipelineShift (pipelineAdvance qs input t) (input t) := by
-  induction t generalizing qs input with
-  | zero => rfl
-  | succ t ih =>
-    simpa only [pipelineAdvance] using
-      ih (pipelineShift qs (input 0)) (fun k => input (k + 1))
-
-theorem pipelineAdvance_fold {α : Type} (qs : List α) (input : Nat → α)
-    (t : Nat) :
-    pipelineAdvance qs input t =
-      (List.range t).foldl (fun qs k => pipelineShift qs (input k)) qs := by
-  induction t with
-  | zero => rfl
-  | succ t ih =>
-    simp only [pipelineAdvance_succ, ih, List.range_succ, List.foldl_append,
-      List.foldl_cons, List.foldl_nil]
-
-theorem pipelineAdvance_latency {α : Type} (qs : List α) (input : Nat → α)
-    (t : Nat) :
-    (pipelineAdvance qs input (t + qs.length)).getLastD (input (t + qs.length)) =
-      input t := by
-  rw [pipelineAdvance_output, pipeline_latency]
-
 /-- State-machine execution with controls; latency counts enabled, non-reset edges. -/
 def pipelineRun (qs : List (BitVec w))
     (inputs : List (BitVec w × BitVec 1 × BitVec 1)) : List (BitVec w) :=
@@ -219,12 +143,6 @@ theorem pipelineRun_length (qs : List (BitVec w))
   | cons i rest ih =>
     simpa only [pipelineRun, List.foldl_cons, pipelineNext_length] using
       ih (pipelineNext qs i.1 i.2.1 i.2.2)
-
-/-- Arbitrary stage computations, evaluated from the preceding stage's old value. -/
-def pipelineComputeShift {α : Type} : List α → α → (Nat → α → α) → List α
-  | [], _, _ => []
-  | q :: rest, data, fs =>
-    fs 0 data :: pipelineComputeShift rest q (fun i => fs (i + 1))
 
 /-- Independent stalls and reset values; the state list determines the topology. -/
 def pipelineComputeNext {α : Type} : List α → α → (Nat → α → α) →
@@ -356,6 +274,65 @@ theorem pipelineComputeAdvance_latency {α : Type} (qs : List α)
     (pipelineComputeAdvance qs fs input (t + qs.length)).getLastD
         (input (t + qs.length)) = pipelineCompose fs qs.length (input t) := by
   rw [pipelineComputeAdvance_output, pipelineComputeSignal_latency]
+
+private theorem pipelineCompose_id (n : Nat) (x : α) :
+    pipelineCompose (fun _ => id) n x = x := by
+  induction n with
+  | zero => rfl
+  | succ n ih => exact ih
+
+/-- Serial composition of any number of unit-delay contracts. -/
+def pipelineSignal {α : Type} (initial : List α) (input : Nat → α) : Nat → α :=
+  pipelineComputeSignal initial (fun _ => id) input
+
+theorem pipelineSignal_cons {α : Type} (q : α) (qs : List α) (input : Nat → α) :
+    pipelineSignal (q :: qs) input = pipelineSignal qs (delaySignal q input) := rfl
+
+/-- Symbolic depth and arbitrary data: no bounded unrolling or depth sweep. -/
+theorem pipeline_latency {α : Type} (initial : List α) (input : Nat → α)
+    (t : Nat) : pipelineSignal initial input (t + initial.length) = input t := by
+  simpa only [pipelineSignal, pipelineCompose_id] using
+    pipelineComputeSignal_latency initial (fun _ => id) input t
+
+/-- State shifting and composition of stage contracts describe the same cycle. -/
+theorem pipelineSignal_shift {α : Type} (qs : List α) (input : Nat → α)
+    (t : Nat) :
+    pipelineSignal (pipelineShift qs (input 0)) (fun k => input (k + 1)) t =
+      pipelineSignal qs input (t + 1) :=
+  pipelineComputeSignal_shift qs (fun _ => id) input t
+
+def pipelineAdvance {α : Type} (qs : List α) (input : Nat → α) (t : Nat) : List α :=
+  pipelineComputeAdvance qs (fun _ => id) input t
+
+theorem pipelineSignal_zero {α : Type} (qs : List α) (input : Nat → α) :
+    pipelineSignal qs input 0 = qs.getLastD (input 0) :=
+  pipelineComputeSignal_zero qs (fun _ => id) input
+
+/-- Structural state execution agrees with serial composition of stage contracts. -/
+theorem pipelineAdvance_output {α : Type} (qs : List α) (input : Nat → α)
+    (t : Nat) :
+    (pipelineAdvance qs input t).getLastD (input t) =
+      pipelineSignal qs input t :=
+  pipelineComputeAdvance_output qs (fun _ => id) input t
+
+theorem pipelineAdvance_fold {α : Type} (qs : List α) (input : Nat → α)
+    (t : Nat) :
+    pipelineAdvance qs input t =
+      (List.range t).foldl (fun qs k => pipelineShift qs (input k)) qs :=
+  pipelineComputeAdvance_fold qs (fun _ => id) input t
+
+theorem pipelineAdvance_succ {α : Type} (qs : List α) (input : Nat → α)
+    (t : Nat) :
+    pipelineAdvance qs input (t + 1) =
+      pipelineShift (pipelineAdvance qs input t) (input t) := by
+  simp only [pipelineAdvance_fold, List.range_succ, List.foldl_append,
+    List.foldl_cons, List.foldl_nil]
+
+theorem pipelineAdvance_latency {α : Type} (qs : List α) (input : Nat → α)
+    (t : Nat) :
+    (pipelineAdvance qs input (t + qs.length)).getLastD (input (t + qs.length)) =
+      input t := by
+  rw [pipelineAdvance_output, pipeline_latency]
 
 /-- Each stage has its own rising edge and enable. Reset assertion is shared,
 asynchronous, and takes priority; every capture reads predecessor old state. -/

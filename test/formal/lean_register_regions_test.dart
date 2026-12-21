@@ -302,7 +302,7 @@ theorem ${t}_next {w : Nat} (s : $t.State w)
   ${model.bv1CasesTactic(using: [
               '$t.stages',
               'Spec.pipelineNext',
-              'Spec.pipelineShift'
+              'Spec.pipelineShift_eq_take'
             ])}
 
 theorem ${t}_output {w : Nat} (s : $t.State w)

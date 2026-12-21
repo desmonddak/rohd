@@ -791,7 +791,9 @@ class Explorer {
             () => SimCompare.iverilogVector(module, stimulus.vectors),
             zoneSpecification: ZoneSpecification(
                 print: (self, parent, zone, line) => printed.add(line)));
-        if (!agrees) {
+        if (agrees == null) {
+          check.outcome = CheckOutcome.unavailable;
+        } else if (!agrees) {
           // A value that differs is said to be. Anything else is Icarus
           // Verilog refusing what it was given, or warning of it.
           final said = printed.join(' ');

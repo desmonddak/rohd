@@ -243,29 +243,41 @@ theorem rvStep_conservation (qs : List (Option α)) (input : Option α) (ready :
     cases q <;> cases hr : rvReady rest ready <;>
       simpa [rvStep, rvReady, rvContents, rvOutput, hr, List.append_assoc] using h
 
-def rvAccepted {α : Type u} : List (Option α) → List (Option α × Bool) → List α
-  | _, [] => []
-  | qs, (input, ready) :: rest =>
-    (if rvReady qs ready then input.toList else []) ++
-      rvAccepted (rvStep qs input ready) rest
+@[simp] private def transferTrace (step : S → I → S) (beats : S → I → List α)
+    (s : S) : List I → List α
+  | [] => []
+  | i :: rest => beats s i ++ transferTrace step beats (step s i) rest
 
-def rvEmitted {α : Type u} : List (Option α) → List (Option α × Bool) → List α
-  | _, [] => []
-  | qs, (input, ready) :: rest =>
-    (if ready then (rvOutput qs input).toList else []) ++
-      rvEmitted (rvStep qs input ready) rest
+private theorem transferTrace_conservation
+    {step : S → I → S} {accepted emitted : S → I → List α} {contents : S → List α}
+    (edge : ∀ s i, emitted s i ++ contents (step s i) = contents s ++ accepted s i)
+    (s : S) (inputs : List I) :
+    transferTrace step emitted s inputs ++ contents (inputs.foldl step s) =
+      contents s ++ transferTrace step accepted s inputs := by
+  induction inputs generalizing s with
+  | nil => simp
+  | cons i rest ih =>
+    simp only [transferTrace, List.foldl_cons, List.append_assoc, ih]
+    rw [← List.append_assoc, edge, List.append_assoc]
+
+def rvAccepted {α : Type u} (qs : List (Option α)) (inputs : List (Option α × Bool)) :
+    List α :=
+  transferTrace (fun s i => rvStep s i.1 i.2)
+    (fun s i => if rvReady s i.2 then i.1.toList else []) qs inputs
+
+def rvEmitted {α : Type u} (qs : List (Option α)) (inputs : List (Option α × Bool)) :
+    List α :=
+  transferTrace (fun s i => rvStep s i.1 i.2)
+    (fun s i => if i.2 then (rvOutput s i.1).toList else []) qs inputs
 
 /-- Arbitrary-run FIFO correctness; no loss, reordering, or duplication. -/
 theorem rvRun_conservation (qs : List (Option α)) (inputs : List (Option α × Bool)) :
     rvEmitted qs inputs ++
         rvContents (inputs.foldl (fun qs i => rvStep qs i.1 i.2) qs) =
       rvContents qs ++ rvAccepted qs inputs := by
-  induction inputs generalizing qs with
-  | nil => simp [rvEmitted, rvAccepted]
-  | cons i rest ih =>
-    rcases i with ⟨input, ready⟩
-    simp only [rvEmitted, rvAccepted, List.foldl_cons, List.append_assoc, ih]
-    rw [← List.append_assoc, rvStep_conservation, List.append_assoc]
+  unfold rvEmitted rvAccepted
+  apply transferTrace_conservation
+  exact fun s i => rvStep_conservation s i.1 i.2
 
 /-- Ready fairness propagates upstream through any finite elastic topology. -/
 theorem rv_ready_fair (states : Nat → List (Option α)) (ready : Nat → Bool)
@@ -587,19 +599,16 @@ theorem rvCompute_output_stable (qs : List (Option α)) (input nextInput : Optio
     (by simpa only [rvComplete_output] using hx)
   exact hout.symm.trans h
 
-def rvComputeAccepted {α : Type} : List (Option α) → List (Option α × Bool) →
-    (Nat → α → α) → List α
-  | _, [], _ => []
-  | qs, (input, ready) :: rest, fs =>
-    (if rvReady qs ready then (input.map (pipelineCompose fs qs.length)).toList else []) ++
-      rvComputeAccepted (rvComputeStep qs input ready fs) rest fs
+def rvComputeAccepted {α : Type} (qs : List (Option α)) (inputs : List (Option α × Bool))
+    (fs : Nat → α → α) : List α :=
+  transferTrace (fun s i => rvComputeStep s i.1 i.2 fs)
+    (fun s i => if rvReady s i.2 then (i.1.map (pipelineCompose fs s.length)).toList else [])
+    qs inputs
 
-def rvComputeEmitted {α : Type} : List (Option α) → List (Option α × Bool) →
-    (Nat → α → α) → List α
-  | _, [], _ => []
-  | qs, (input, ready) :: rest, fs =>
-    (if ready then (rvOutput qs input).toList else []) ++
-      rvComputeEmitted (rvComputeStep qs input ready fs) rest fs
+def rvComputeEmitted {α : Type} (qs : List (Option α)) (inputs : List (Option α × Bool))
+    (fs : Nat → α → α) : List α :=
+  transferTrace (fun s i => rvComputeStep s i.1 i.2 fs)
+    (fun s i => if i.2 then (rvOutput s i.1).toList else []) qs inputs
 
 theorem rvComputeStep_conservation (qs : List (Option α)) (input : Option α)
     (ready : Bool) (fs : Nat → α → α) :
@@ -617,12 +626,9 @@ theorem rvComputeRun_conservation (qs : List (Option α))
     rvComputeEmitted qs inputs fs ++
         rvContents (rvComplete (inputs.foldl (fun qs i => rvComputeStep qs i.1 i.2 fs) qs) fs) =
       rvContents (rvComplete qs fs) ++ rvComputeAccepted qs inputs fs := by
-  induction inputs generalizing qs with
-  | nil => simp [rvComputeEmitted, rvComputeAccepted]
-  | cons i rest ih =>
-    rcases i with ⟨input, ready⟩
-    simp only [rvComputeEmitted, rvComputeAccepted, List.foldl_cons, List.append_assoc, ih]
-    rw [← List.append_assoc, rvComputeStep_conservation, List.append_assoc]
+  unfold rvComputeEmitted rvComputeAccepted
+  apply transferTrace_conservation (contents := fun s => rvContents (rvComplete s fs))
+  exact fun s i => rvComputeStep_conservation s i.1 i.2 fs
 
 /-- Every accepted payload eventually arrives with the full ordered stage
 composition, under a valid-responsive sink and a reset-free episode. -/
@@ -1182,29 +1188,24 @@ theorem conservation (stages : RVStages α β) (qs : stages.Slots)
   simpa only [step_refines, complete_output, complete_ready] using
     rvStep_conservation (stages.complete qs) (input.map stages.eval) downstream
 
-def accepted (stages : RVStages α β) : stages.Slots → List (Option α × Bool) → List β
-  | _, [] => []
-  | qs, (input, downstream) :: rest =>
-    (if stages.ready qs downstream then (input.map stages.eval).toList else []) ++
-      stages.accepted (stages.step qs input downstream) rest
+def accepted (stages : RVStages α β) (qs : stages.Slots)
+    (inputs : List (Option α × Bool)) : List β :=
+  transferTrace (fun s i => stages.step s i.1 i.2)
+    (fun s i => if stages.ready s i.2 then (i.1.map stages.eval).toList else []) qs inputs
 
-def emitted (stages : RVStages α β) : stages.Slots → List (Option α × Bool) → List β
-  | _, [] => []
-  | qs, (input, downstream) :: rest =>
-    (if downstream then (stages.output qs input).toList else []) ++
-      stages.emitted (stages.step qs input downstream) rest
+def emitted (stages : RVStages α β) (qs : stages.Slots)
+    (inputs : List (Option α × Bool)) : List β :=
+  transferTrace (fun s i => stages.step s i.1 i.2)
+    (fun s i => if i.2 then (stages.output s i.1).toList else []) qs inputs
 
 theorem run_conservation (stages : RVStages α β) (qs : stages.Slots)
     (inputs : List (Option α × Bool)) :
     stages.emitted qs inputs ++
         rvContents (stages.complete (inputs.foldl (fun qs i => stages.step qs i.1 i.2) qs)) =
       rvContents (stages.complete qs) ++ stages.accepted qs inputs := by
-  induction inputs generalizing qs with
-  | nil => simp [emitted, accepted]
-  | cons i rest ih =>
-    rcases i with ⟨input, downstream⟩
-    simp only [emitted, accepted, List.foldl_cons, List.append_assoc, ih]
-    rw [← List.append_assoc, conservation, List.append_assoc]
+  unfold emitted accepted
+  apply transferTrace_conservation (contents := fun s => rvContents (stages.complete s))
+  exact fun s i => stages.conservation s i.1 i.2
 
 theorem output_stable (stages : RVStages α β) (qs : stages.Slots)
     (input nextInput : Option α) (nonempty : 0 < stages.depth)

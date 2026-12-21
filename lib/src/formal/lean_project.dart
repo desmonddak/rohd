@@ -93,14 +93,23 @@ srcDir = "${rohd.resolveSymbolicLinksSync().replaceAll(r'\', '/')}"
   }
 
   /// Makes [file] hold [contents], leaving it alone if it already does, and
-  /// never leaving a part of it for another process to read.
+  /// never leaving a part of it for another process or isolate to read.
   static void _write(File file, String contents) {
     if (file.existsSync() && file.readAsStringSync() == contents) {
       return;
     }
     file.parent.createSync(recursive: true);
-    File('${file.path}.$pid.tmp')
-      ..writeAsStringSync(contents)
-      ..renameSync(file.path);
+    final temporary = file.parent.createTempSync('rohd_project_');
+    final staged = File('${temporary.path}/contents');
+    try {
+      staged
+        ..writeAsStringSync(contents)
+        ..renameSync(file.path);
+    } finally {
+      if (staged.existsSync()) {
+        staged.deleteSync();
+      }
+      temporary.deleteSync();
+    }
   }
 }

@@ -986,11 +986,11 @@ signal-valued reset, or multiclock semantics.
 
 The same specification library defines `pipelineShift`, `pipelineNext` and
 `pipelineRun` for lists of arbitrary length, and proves depth preservation,
-reset-to-zero and hold laws. `pipelineSignal` composes any number of unit-delay
-contracts. Induction proves `pipeline_latency` for every depth, input stream
-and observation time. `pipelineAdvance_output` connects this stream
-composition to structural state execution; `pipelineAdvance_latency` gives
-the corresponding state-machine latency law.
+reset-to-zero and hold laws. `pipelineShift_eq_take` exposes the old-state
+shift as a single list operation for downstream bindings. `pipelineSignal`
+and `pipelineAdvance` specialize the computation-stage models to identity
+functions, so `pipeline_latency`, `pipelineAdvance_output` and
+`pipelineAdvance_latency` reuse the arbitrary-depth proofs below.
 
 The register-region tests bind actual ROHD `Pipeline` implementations with
 one and three identity stages to this specification. Each binding proves:
@@ -1074,6 +1074,11 @@ Kernel-checked theorems establish:
 - Reset flushing of all pending transactions.
 - Eventual delivery of every stored or accepted transaction, even with arbitrary intervening input traffic, when the consumer eventually responds to an offered valid output.
 - `rv_buffered_waiting_progress`: a ready-waiting producer and valid-waiting consumer compose safely through a positive-depth buffer, without assuming the consumer asserts ready independently.
+
+Identity, computation, and heterogeneous typed stages share the same
+induction from one-edge transfer conservation to arbitrary reset-free runs.
+Each model supplies its own step and observations; reset and progress
+remain separate laws.
 
 `rv_ready_fair_responsive` is the compositional bridge: a nonempty pipeline
 turns a valid-responsive consumer into recurrent upstream readiness. Zero-depth
